@@ -218,61 +218,7 @@ layout_start('Dashboard', 'dashboard'); ?>
 </div>
 
 <div class="row g-3 mb-3">
-  <div class="col-lg-7">
-    <div class="dsh-card">
-      <div class="dsh-card-h">
-        <span class="t"><i class="bi bi-bar-chart-steps"></i> Class overview</span>
-        <a class="lnk" href="<?php echo h(url('admin/classes.php')); ?>">Manage classes <i class="bi bi-arrow-right-short"></i></a>
-      </div>
-      <div class="dsh-card-b">
-        <?php if ($classRows): ?>
-          <?php foreach ($classRows as $cr): $n = (int)$cr['n']; $w = $n > 0 ? max(4, (int)round($n / $maxClass * 100)) : 0; ?>
-            <div class="dsh-bar">
-              <div class="dsh-bar-t">
-                <a class="nm" href="<?php echo h(url('admin/students.php?class_id=' . (int)$cr['id'])); ?>"><i class="bi bi-<?php echo ($cr['level'] ?? 'O') === 'A' ? 'mortarboard' : 'book'; ?>"></i><?php echo h($cr['name']); ?></a>
-                <span class="pv"><?php echo number_format($n); ?> student<?php echo $n === 1 ? '' : 's'; ?></span>
-              </div>
-              <div class="dsh-track"><div class="dsh-fill<?php echo ($cr['level'] ?? 'O') === 'A' ? ' a' : ''; ?><?php echo $n ? '' : ' zero'; ?>" style="width:<?php echo $n ? $w : 100; ?>%"></div></div>
-            </div>
-          <?php endforeach; ?>
-        <?php else: ?>
-          <div class="dsh-empty"><i class="bi bi-building"></i>No classes yet.</div>
-        <?php endif; ?>
-      </div>
-    </div>
-  </div>
-
-  <div class="col-lg-5">
-    <div class="dsh-card">
-      <div class="dsh-card-h">
-        <span class="t"><i class="bi bi-journal-text"></i> Recent exams</span>
-        <a class="lnk" href="<?php echo h(url('admin/exams.php')); ?>">All exams <i class="bi bi-arrow-right-short"></i></a>
-      </div>
-      <div class="dsh-card-b">
-        <?php if ($examRows): ?>
-          <?php foreach ($examRows as $e): ?>
-            <div class="dsh-exam">
-              <span class="ic"><i class="bi bi-file-earmark-text"></i></span>
-              <div class="min-w-0">
-                <div class="nm text-truncate" style="max-width:200px"><?php echo h($e['name']); ?></div>
-                <div class="mt">
-                  <span class="dsh-badge <?php echo $e['status'] === 'open' ? 'open' : 'closed'; ?>"><?php echo $e['status'] === 'open' ? 'Open' : 'Closed'; ?></span>
-                  <?php if ($e['published']): ?><span class="dsh-badge pub">Published</span><?php endif; ?>
-                  <span><?php echo (int)$e['cands']; ?> candidates</span>
-                  <span>&middot;</span>
-                  <span><?php echo (int)$e['n_scores']; ?> scores</span>
-                  <?php if ($e['avg_score'] !== null): ?><span>&middot;</span><span>avg <?php echo h(number_format((float)$e['avg_score'], 1)); ?></span><?php endif; ?>
-                </div>
-              </div>
-              <a class="go" href="<?php echo h(url('admin/exam_view.php?id=' . (int)$e['id'])); ?>">Manage <i class="bi bi-chevron-right"></i></a>
-            </div>
-          <?php endforeach; ?>
-        <?php else: ?>
-          <div class="dsh-empty"><i class="bi bi-inbox"></i>No exams yet. <a class="fw-bold text-decoration-none" href="<?php echo h(url('admin/exam_form.php')); ?>">Create one</a>.</div>
-        <?php endif; ?>
-      </div>
-    </div>
-  </div>
+<!-- Class overview and Recent exams removed -->
 </div>
 
 <div class="row g-3 mb-3">
