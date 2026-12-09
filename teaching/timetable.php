@@ -33,12 +33,19 @@ if ($ready) {
         if (!$isAdmin) $status = 'Active';
         $id = (int)$tt['id'];
     } else {
-        $tt = tt_find_latest($school_id, (int)$year['id'], $group, $status, $isAdmin ? 0 : (int)$tid);
+        // Bila id iliyobainishwa, tafuta ratiba ya hivi karibuni iliyochapishwa
+        // (Active) kati ya makundi yote, ili ratiba ya hivi karibuni ionekane.
+        $lookupGroup = $group;
+        if (!$id && !isset($_GET['group'])) $lookupGroup = 'all';
+        $tt = tt_find_latest($school_id, (int)$year['id'], $lookupGroup, $status, $isAdmin ? 0 : (int)$tid);
         if (!$tt && $isAdmin && $status === 'Active') {
-            $tt = tt_find_latest($school_id, (int)$year['id'], $group, 'Pending', 0);
+            $tt = tt_find_latest($school_id, (int)$year['id'], $lookupGroup, 'Pending', 0);
             if ($tt) $status = 'Pending';
         }
-        if ($tt) $id = (int)$tt['id'];
+        if ($tt) {
+            $id = (int)$tt['id'];
+            $group = (string)$tt['group_level'];
+        }
     }
     // tt_find_latest() returns the timetables row only; load entries/requirements.
     if ($tt && !array_key_exists('entries', $tt)) {
@@ -55,6 +62,22 @@ if (is_post() && $isAdmin) {
         if ($pid && tt_publish($pid, $school_id)) flash('success', 'Timetable published successfully.');
         else flash('danger', 'Could not publish the timetable. Make sure it exists.');
         redirect('teaching/timetable.php?id=' . $pid);
+    }
+    if (($_POST['action'] ?? '') === 'delete') {
+        $did = (int)($_POST['id'] ?? 0);
+        try {
+            if ($did && tt_delete($did, $school_id)) flash('success', 'Timetable deleted successfully.');
+            else flash('danger', 'Could not delete the timetable.');
+        } catch (Exception $e) {
+            flash('danger', $e->getMessage());
+        }
+        redirect('teaching/timetable.php');
+    }
+    if (($_POST['action'] ?? '') === 'regenerate') {
+        $rid = (int)($_POST['id'] ?? 0);
+        $res = $rid ? tt_regenerate($rid, $school_id) : ['ok' => false, 'message' => 'Timetable not found.', 'id' => 0];
+        flash(!empty($res['ok']) ? 'success' : 'danger', (string)($res['message'] ?? 'Could not regenerate timetable.'));
+        redirect('teaching/timetable.php?id=' . ($rid ?: (int)($res['id'] ?? 0)));
     }
 }
 
@@ -75,11 +98,7 @@ if ($tt) {
     if (!$isAdmin) { $sql .= ' AND e.teacher_id = ?'; $p[] = (int)$tid; }
     $subjectOptions = q_all($sql . ' ORDER BY s.name', $p);
 
-    $sql = 'SELECT DISTINCT u.id, u.full_name FROM timetable_entries e JOIN users u ON u.id = e.teacher_id
-            WHERE e.timetable_id = ? AND e.teacher_id IS NOT NULL';
-    $p = [$id];
-    if (!$isAdmin) { $sql .= ' AND e.teacher_id = ?'; $p[] = (int)$tid; }
-    $teacherOptions = q_all($sql . ' ORDER BY u.full_name', $p);
+    $teacherOptions = [];
 
     if (tt_streams_installed()) {
         $sql = "SELECT DISTINCT e.stream FROM timetable_entries e WHERE e.timetable_id = ? AND e.stream <> ''";
@@ -97,9 +116,7 @@ $subject_id = (int)($_GET['subject_id'] ?? 0);
 $allowedSubjectIds = array_map('intval', array_column($subjectOptions, 'id'));
 if ($subject_id && !in_array($subject_id, $allowedSubjectIds, true)) $subject_id = 0;
 
-$teacher_id = $isAdmin ? (int)($_GET['teacher_id'] ?? 0) : (int)$tid;
-$allowedTeacherIds = array_map('intval', array_column($teacherOptions, 'id'));
-if ($teacher_id && !in_array($teacher_id, $allowedTeacherIds, true)) $teacher_id = 0;
+$teacher_id = $isAdmin ? 0 : (int)$tid;
 
 $stream = trim((string)($_GET['stream'] ?? ''));
 $allowedStreams = array_map('strval', array_column($streamOptions, 'stream'));
@@ -115,15 +132,6 @@ if ($class_id) {
 $matrix = $tt
     ? tt_build_matrix($tt, $display_classes, ['subject_id' => $subject_id, 'teacher_id' => $teacher_id, 'stream' => $stream])
     : ['columns' => [], 'rows' => [], 'total_rows' => 0, 'stats' => [], 'filtered' => false];
-
-/* Muhtasari wa walimu na idadi ya vipindi (kwa ratiba nzima). */
-$teacherSummary = [];
-if ($tt) {
-    $teacherSummary = q_all('SELECT e.teacher_id, u.full_name, COUNT(*) AS periods
-        FROM timetable_entries e JOIN users u ON u.id = e.teacher_id
-        WHERE e.timetable_id = ? AND e.teacher_id IS NOT NULL
-        GROUP BY e.teacher_id, u.full_name ORDER BY u.full_name', [$id]);
-}
 
 /* ---------------- Names and metadata ---------------- */
 
@@ -187,6 +195,10 @@ if (($ready && $tt && ($_GET['action'] ?? '') === 'export') && !empty($matrix['r
 $statusLabels = ['Active' => 'Published', 'Pending' => 'Unpublished', 'Archived' => 'Archived', 'all' => 'All'];
 $exportBase = array_merge($filterParams, ['action' => 'export']);
 
+$ttList = $ready ? tt_list($school_id, 0, 'all', 'all') : [];
+$scForName = active_school();
+$schoolNameForList = tt_school_title($scForName ? $scForName['name'] : system_name());
+
 layout_start('General Teaching Timetable', 'teach');
 teaching_nav('timetable');
 ?>
@@ -201,118 +213,31 @@ teaching_nav('timetable');
 <div class="d-flex flex-wrap align-items-start justify-content-between gap-2 mb-3 d-print-none">
   <div>
     <h5 class="fw-bold mb-1"><i class="bi bi-calendar3-week"></i> General Teaching Timetable</h5>
-    <div class="text-muted small">Saved timetables in the MSSIS layout: day/class rows, numbered sessions with times, breaks and events.</div>
   </div>
   <div class="d-flex flex-wrap gap-2">
     <?php if ($isAdmin): ?>
-      <a class="btn btn-sm btn-primary fw-bold" href="<?php echo h(url('teaching/timetable_auto.php?year_id=' . (int)$year['id'])); ?>">
-        <i class="bi bi-magic"></i> Auto Generator
-      </a>
       <a class="btn btn-sm btn-outline-primary" href="<?php echo h(url('teaching/timetable_new.php?year_id=' . (int)$year['id'] . '&group=' . urlencode($group === 'all' ? 'ordinary' : $group))); ?>">
-        <i class="bi bi-calendar-plus"></i> Generate New
+        <i class="bi bi-calendar-plus"></i> Create Timetable
       </a>
     <?php endif; ?>
-    <?php if ($isAdmin && $tt && $tt['status'] !== 'Active'): ?>
-      <form method="post" class="m-0" onsubmit="return confirm('Publish this timetable? Any other timetable for this group will be archived.');">
+    <?php if ($isAdmin && $tt): ?>
+      <form method="post" class="m-0">
+        <?php echo csrf_field(); ?>
+        <input type="hidden" name="action" value="regenerate">
+        <input type="hidden" name="id" value="<?php echo (int)$tt['id']; ?>">
+        <button type="submit" class="btn btn-sm btn-outline-primary fw-bold" title="Regenerate" aria-label="Regenerate"><i class="bi bi-arrow-repeat"></i></button>
+      </form>
+      <form method="post" class="m-0" id="ttPublishForm" onsubmit="return ttConfirmPublish(event)">
         <?php echo csrf_field(); ?>
         <input type="hidden" name="action" value="publish">
         <input type="hidden" name="id" value="<?php echo (int)$tt['id']; ?>">
-        <button class="btn btn-sm btn-warning fw-bold"><i class="bi bi-calendar-check"></i> Publish</button>
-      </form>
-    <?php endif; ?>
-    <?php if ($tt && !empty($matrix['rows'])): ?>
-      <div class="dropdown">
-        <button class="btn btn-sm btn-outline-secondary dropdown-toggle" type="button" data-bs-toggle="dropdown" aria-expanded="false">
-          <i class="bi bi-download"></i> Export
+        <button type="button" class="btn btn-sm btn-warning fw-bold" data-bs-toggle="modal" data-bs-target="#ttPublishModal" title="<?php echo (($tt['status'] ?? '') === 'Active') ? 'Republish' : 'Publish'; ?>" aria-label="<?php echo (($tt['status'] ?? '') === 'Active') ? 'Republish' : 'Publish'; ?>">
+          <i class="bi bi-calendar-check"></i>
         </button>
-        <ul class="dropdown-menu">
-          <li><a class="dropdown-item" href="<?php echo h(url('teaching/timetable.php?' . http_build_query(array_merge($exportBase, ['format' => 'xlsx'])))); ?>"><i class="bi bi-file-earmark-excel"></i> Excel (.xlsx)</a></li>
-          <li><a class="dropdown-item" href="<?php echo h(url('teaching/timetable.php?' . http_build_query(array_merge($exportBase, ['format' => 'pdf_a4'])))); ?>"><i class="bi bi-file-earmark-pdf"></i> PDF A4</a></li>
-          <li><a class="dropdown-item" href="<?php echo h(url('teaching/timetable.php?' . http_build_query(array_merge($exportBase, ['format' => 'pdf_a3'])))); ?>"><i class="bi bi-file-earmark-pdf"></i> PDF A3</a></li>
-        </ul>
-      </div>
-      <button type="button" class="btn btn-sm btn-outline-secondary" onclick="window.print()"><i class="bi bi-printer"></i> Print</button>
+      </form>
     <?php endif; ?>
   </div>
 </div>
-
-<div class="card shadow-sm mb-3 d-print-none"><div class="card-body">
-  <form method="get" class="row g-2 align-items-end">
-    <?php if ($id): ?><input type="hidden" name="id" value="<?php echo (int)$id; ?>"><?php endif; ?>
-    <div class="col-6 col-md-2">
-      <label class="form-label small fw-bold mb-1">Year</label>
-      <select name="year_id" class="form-select form-select-sm">
-        <?php foreach ($years as $y): ?>
-          <option value="<?php echo (int)$y['id']; ?>"<?php echo (int)$year['id'] === (int)$y['id'] ? ' selected' : ''; ?>><?php echo h($y['name']); ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <?php if ($isAdmin): ?>
-      <div class="col-6 col-md-2">
-        <label class="form-label small fw-bold mb-1">Status</label>
-        <select name="status" class="form-select form-select-sm">
-          <?php foreach (['Active', 'Pending', 'Archived', 'all'] as $st): ?>
-            <option value="<?php echo $st; ?>"<?php echo $status === $st ? ' selected' : ''; ?>><?php echo h($statusLabels[$st]); ?></option>
-          <?php endforeach; ?>
-        </select>
-      </div>
-    <?php endif; ?>
-    <div class="col-6 col-md-2">
-      <label class="form-label small fw-bold mb-1">Group</label>
-      <select name="group" class="form-select form-select-sm">
-        <?php foreach (tt_groups() as $g => $label): ?>
-          <option value="<?php echo h($g); ?>"<?php echo $group === $g ? ' selected' : ''; ?>><?php echo h($label); ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="col-6 col-md-2">
-      <label class="form-label small fw-bold mb-1">Class</label>
-      <select name="class_id" class="form-select form-select-sm">
-        <option value="0">All classes</option>
-        <?php foreach ($classRows as $c): ?>
-          <option value="<?php echo (int)$c['id']; ?>"<?php echo $class_id === (int)$c['id'] ? ' selected' : ''; ?>><?php echo h($c['name']); ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <?php if ($streamOptions): ?>
-      <div class="col-6 col-md-2">
-        <label class="form-label small fw-bold mb-1">Stream</label>
-        <select name="stream" class="form-select form-select-sm">
-          <option value="">All streams</option>
-          <?php foreach ($streamOptions as $so): $sv = (string)$so['stream']; ?>
-            <option value="<?php echo h($sv); ?>"<?php echo $stream === $sv ? ' selected' : ''; ?>><?php echo h($sv); ?></option>
-          <?php endforeach; ?>
-        </select>
-      </div>
-    <?php endif; ?>
-    <div class="col-6 col-md-2">
-      <label class="form-label small fw-bold mb-1">Subject</label>
-      <select name="subject_id" class="form-select form-select-sm">
-        <option value="0">All subjects</option>
-        <?php foreach ($subjectOptions as $s): ?>
-          <option value="<?php echo (int)$s['id']; ?>"<?php echo $subject_id === (int)$s['id'] ? ' selected' : ''; ?>><?php echo h($s['name']); ?></option>
-        <?php endforeach; ?>
-      </select>
-    </div>
-    <div class="col-6 col-md-2">
-      <label class="form-label small fw-bold mb-1">Teacher</label>
-      <?php if (!$isAdmin): ?>
-        <input type="text" class="form-control form-control-sm" value="<?php echo h($me['full_name'] ?? ''); ?>" disabled>
-      <?php else: ?>
-        <select name="teacher_id" class="form-select form-select-sm">
-          <option value="0">All teachers</option>
-          <?php foreach ($teacherOptions as $t): ?>
-            <option value="<?php echo (int)$t['id']; ?>"<?php echo $teacher_id === (int)$t['id'] ? ' selected' : ''; ?>><?php echo h($t['full_name']); ?></option>
-          <?php endforeach; ?>
-        </select>
-      <?php endif; ?>
-    </div>
-    <div class="col-12 d-flex flex-wrap gap-2 mt-1">
-      <button class="btn btn-sm btn-primary"><i class="bi bi-funnel"></i> Filter</button>
-      <a class="btn btn-sm btn-outline-secondary" href="<?php echo h(url('teaching/timetable.php')); ?>"><i class="bi bi-arrow-counterclockwise"></i> Reset</a>
-    </div>
-  </form>
-</div></div>
 
 <?php if (!$tt): ?>
   <div class="alert alert-info">
@@ -322,105 +247,255 @@ teaching_nav('timetable');
       Timetables could not be loaded because the tables are not installed.
     <?php else: ?>
       No timetable has been created for year <b><?php echo h($year['name'] ?? ''); ?></b> and group <b><?php echo h(tt_group_label($group)); ?></b>.
-      Click <a href="<?php echo h(url('teaching/timetable_new.php?year_id=' . (int)$year['id'] . '&group=' . urlencode($group === 'all' ? 'ordinary' : $group))); ?>">Generate New</a> to create a new timetable.
+      Click <a href="<?php echo h(url('teaching/timetable_new.php?year_id=' . (int)$year['id'] . '&group=' . urlencode($group === 'all' ? 'ordinary' : $group))); ?>">Create Timetable</a> to create a new timetable.
     <?php endif; ?>
   </div>
-<?php else: ?>
-
-  <div class="card shadow-sm mb-3">
-    <div class="card-body py-2">
-      <div class="d-flex flex-wrap gap-3 align-items-center small">
-        <span><b>Status:</b>
-          <?php
-            $badge = $tt['status'] === 'Active' ? 'success' : ($tt['status'] === 'Pending' ? 'warning text-dark' : 'secondary');
-            echo '<span class="badge text-bg-' . $badge . '">' . h($statusLabels[$tt['status']] ?? $tt['status']) . '</span>';
-          ?>
-        </span>
-        <span><b>Published:</b> <?php echo h($tt['published_at'] ? date('d/m/Y H:i', strtotime($tt['published_at'])) : 'Not yet'); ?></span>
-        <span><b>Group:</b> <?php echo h(tt_group_label($tt['group_level'])); ?></span>
-        <?php if ($streamOptions): ?><span><b>Streams:</b> <?php echo count($streamOptions); ?></span><?php endif; ?>
-        <span><b>Sessions per day:</b> <?php echo (int)$tt['sessions_per_day']; ?></span>
-        <span><b>Session duration:</b> <?php echo (int)$tt['session_duration']; ?> mins</span>
-        <span><b>Time:</b> <?php echo h(substr((string)$tt['start_time'], 0, 5) . ' - ' . substr((string)$tt['end_time'], 0, 5)); ?></span>
-        <span><b>Saturday:</b> <?php echo !empty($tt['include_saturday']) ? 'Yes' : 'No'; ?></span>
-        <span><b>Sunday:</b> <?php echo !empty($tt['include_sunday']) ? 'Yes' : 'No'; ?></span>
-      </div>
-    </div>
-  </div>
-
-  <style>
-  <?php echo tt_css(); ?>
-  @media print{
-    @page{size:A3 landscape;margin:6mm}
-    .tt-wrap{overflow:visible;border-radius:0;box-shadow:none}
-    .tt-table{page-break-inside:auto}
-    .tt-table thead{display:table-header-group}
-    .tt-table tr{page-break-inside:avoid}
-    .tt-table th,.tt-table td{-webkit-print-color-adjust:exact;print-color-adjust:exact}
-    .tt-doc-head{border-radius:0}
-  }
-  </style>
-
-  <div class="tt-doc-head mb-3">
-    <div class="tt-school"><?php $sc = active_school(); echo h(tt_school_title($sc ? $sc['name'] : system_name())); ?></div>
-    <div class="tt-title"><?php echo h($title); ?></div>
-    <?php if ($meta !== ''): ?><div class="tt-meta"><?php echo h($meta); ?></div><?php endif; ?>
-  </div>
-
-  <?php echo tt_render_table($matrix); ?>
-
-  <?php echo tt_render_footer(tt_academic_master_name()); ?>
-
-  <?php if ($teacherSummary): ?>
-    <div class="card shadow-sm mt-3 d-print-none">
-      <div class="card-header bg-white fw-bold"><i class="bi bi-people"></i> Muhtasari wa walimu na idadi ya vipindi</div>
-      <div class="card-body p-0">
-        <div class="table-responsive">
-          <table class="table table-sm align-middle mb-0">
-            <thead class="table-light">
-              <tr>
-                <th style="width:50px">#</th>
-                <th>Mwalimu</th>
-                <th class="text-end" style="width:120px">Vipindi</th>
-              </tr>
-            </thead>
-            <tbody>
-              <?php $tsn = 0; $tstotal = 0; foreach ($teacherSummary as $tr): $tsn++; $tstotal += (int)$tr['periods']; ?>
-                <tr>
-                  <td class="text-muted"><?php echo $tsn; ?></td>
-                  <td><?php echo h($tr['full_name']); ?></td>
-                  <td class="text-end fw-bold"><?php echo (int)$tr['periods']; ?></td>
-                </tr>
-              <?php endforeach; ?>
-              <tr class="table-light fw-bold">
-                <td></td>
-                <td>Jumla</td>
-                <td class="text-end"><?php echo $tstotal; ?></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-    </div>
-  <?php endif; ?>
-
-  <?php if ($matrix['stats']): ?>
-    <div class="card shadow-sm mt-3 d-print-none">
-      <div class="card-header bg-white fw-bold">Period distribution by subject</div>
-      <div class="card-body">
-        <div class="d-flex flex-wrap gap-2">
-          <?php foreach ($matrix['stats'] as $name => $n): ?>
-            <span class="badge text-bg-light border"><?php echo h($name); ?>: <b><?php echo (int)$n; ?></b></span>
-          <?php endforeach; ?>
-        </div>
-        <p class="small text-muted mt-2 mb-0">
-          Total visible periods: <b><?php echo (int)array_sum($matrix['stats']); ?></b>.
-          <b>B</b> columns are breaks (merged once across the whole week) and are not used for lessons. Compulsory periods end at lunch time; the periods after lunch are <b>remedial</b> and mix science with arts. Events (for example worship) are merged inside the periods they take, with their own style. A subject with 3 periods a week gets one <b>double</b> (two periods in a row) plus one single; 5 periods gets two doubles plus one single.
-        </p>
-      </div>
-    </div>
-  <?php endif; ?>
-
 <?php endif; ?>
 
+<?php if ($ready): ?>
+<div class="card shadow-sm mt-3 d-print-none">
+  <div class="card-header bg-white d-flex flex-wrap align-items-center gap-2">
+    <span class="fw-bold"><i class="bi bi-list-ul"></i> Created timetables</span>
+    <div class="ms-auto d-flex flex-wrap gap-2 align-items-center">
+      <select id="ttFilterYear" class="form-select form-select-sm" style="width:auto;min-width:120px">
+        <option value="">All years</option>
+        <?php foreach ($years as $y): ?>
+          <option value="<?php echo (int)$y['id']; ?>"<?php echo (int)$year['id'] === (int)$y['id'] ? ' selected' : ''; ?>><?php echo h($y['name']); ?></option>
+        <?php endforeach; ?>
+      </select>
+      <select id="ttFilterGroup" class="form-select form-select-sm" style="width:auto;min-width:140px">
+        <option value="">All groups</option>
+        <?php foreach (tt_groups() as $g => $label): ?>
+          <option value="<?php echo h($g); ?>"><?php echo h($label); ?></option>
+        <?php endforeach; ?>
+      </select>
+      <select id="ttFilterStatus" class="form-select form-select-sm" style="width:auto;min-width:120px">
+        <option value="">All statuses</option>
+        <option value="Active">Published</option>
+        <option value="Pending">On progress</option>
+        <option value="Archived">Archived</option>
+      </select>
+      <input id="ttFilterSearch" type="search" class="form-control form-control-sm" placeholder="Search..." style="width:160px">
+    </div>
+  </div>
+  <div class="card-body p-0">
+    <div class="table-responsive">
+      <table class="table table-sm table-hover align-middle mb-0" id="ttListTable">
+        <thead class="table-light">
+          <tr>
+            <th style="width:50px">#</th>
+            <th>Timetable name</th>
+            <th>Level / Group</th>
+            <th>Start time</th>
+            <th>End time</th>
+            <th>Status</th>
+            <th class="text-end" style="width:160px">Actions</th>
+          </tr>
+        </thead>
+        <tbody id="ttListBody">
+          <?php if (!$ttList): ?>
+            <tr class="tt-empty"><td colspan="7" class="text-center text-muted py-3">No timetables created yet.</td></tr>
+          <?php else: foreach ($ttList as $t): ?>
+            <?php
+              $ttCreated = !empty($t['created_at']) ? strtotime($t['created_at']) : time();
+              $ttMonthYear = date('F Y', $ttCreated);
+              $ttSchoolSentence = ucfirst(strtolower((string)$schoolNameForList));
+              $ttDisplayName = $ttSchoolSentence . ', ' . date('d M Y', $ttCreated);
+            ?>
+            <tr class="tt-row"
+                data-year="<?php echo (int)$t['academic_year_id']; ?>"
+                data-group="<?php echo h((string)$t['group_level']); ?>"
+                data-status="<?php echo h((string)$t['status']); ?>"
+                data-name="<?php echo h(strtolower($ttDisplayName)); ?>">
+              <td class="text-muted tt-idx"></td>
+              <td class="fw-semibold"><?php echo h($ttDisplayName); ?></td>
+              <td><?php echo h(tt_group_label((string)$t['group_level'])); ?></td>
+              <td><?php echo h(substr((string)$t['start_time'], 0, 5)); ?></td>
+              <td><?php echo h(substr((string)$t['end_time'], 0, 5)); ?></td>
+              <td>
+                <?php if ($t['status'] === 'Active'): ?>
+                  <span class="text-success" title="Published"><i class="bi bi-check-circle-fill fs-5"></i></span>
+                <?php elseif ($t['status'] === 'Pending'): ?>
+                  <span class="text-warning" title="On progress"><i class="bi bi-hourglass-split fs-5"></i></span>
+                <?php else: ?>
+                  <span class="text-secondary" title="<?php echo h($t['status']); ?>"><i class="bi bi-archive fs-5"></i></span>
+                <?php endif; ?>
+              </td>
+              <td class="text-end">
+                <a class="btn btn-sm btn-outline-primary" href="<?php echo h(url('teaching/timetable_new.php?year_id=' . (int)$t['academic_year_id'] . '&group=' . urlencode((string)$t['group_level']) . '&created=' . (int)$t['id'])); ?>" title="View"><i class="bi bi-eye"></i> View</a>
+                <?php if ($isAdmin): ?>
+                  <form method="post" class="d-inline" onsubmit="return ttConfirmDelete(event)">
+                    <?php echo csrf_field(); ?>
+                    <input type="hidden" name="action" value="delete">
+                    <input type="hidden" name="id" value="<?php echo (int)$t['id']; ?>">
+                    <button class="btn btn-sm btn-outline-danger" title="Delete"><i class="bi bi-trash3"></i></button>
+                  </form>
+                <?php endif; ?>
+              </td>
+            </tr>
+          <?php endforeach; endif; ?>
+        </tbody>
+      </table>
+    </div>
+  </div>
+  <div class="card-footer bg-white">
+    <div class="d-flex flex-wrap align-items-center gap-2">
+      <span class="small text-muted" id="ttPageInfo"></span>
+    </div>
+    <div class="d-flex justify-content-center mt-2" id="ttPagination"></div>
+  </div>
+</div>
+<?php endif; ?>
+
+<div class="modal fade" id="ttPublishModal" tabindex="-1" aria-labelledby="ttPublishModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="ttPublishModalLabel">Publish timetable</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Publish this timetable? Any other timetable for this group will be archived.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-warning fw-bold" onclick="ttDoPublish()">Publish</button>
+      </div>
+    </div>
+  </div>
+</div>
+<div class="modal fade" id="ttDeleteModal" tabindex="-1" aria-labelledby="ttDeleteModalLabel" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="ttDeleteModalLabel">Delete timetable</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        Are you sure you want to delete this timetable? This action cannot be undone.
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+        <button type="button" class="btn btn-danger fw-bold" onclick="ttDoDelete()">Delete</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+  var ttPendingPublishForm = null;
+  var ttPendingDeleteForm = null;
+  function ttConfirmPublish(e) {
+    e.preventDefault();
+    ttPendingPublishForm = e.target;
+    var m = new bootstrap.Modal(document.getElementById('ttPublishModal'));
+    m.show();
+    return false;
+  }
+  function ttDoPublish() {
+    var modalEl = document.getElementById('ttPublishModal');
+    var inst = bootstrap.Modal.getInstance(modalEl);
+    if (inst) inst.hide();
+    var f = ttPendingPublishForm || document.getElementById('ttPublishForm');
+    if (f) f.submit();
+  }
+  function ttConfirmDelete(e) {
+    e.preventDefault();
+    ttPendingDeleteForm = e.target;
+    var m = new bootstrap.Modal(document.getElementById('ttDeleteModal'));
+    m.show();
+    return false;
+  }
+  function ttDoDelete() {
+    var modalEl = document.getElementById('ttDeleteModal');
+    var inst = bootstrap.Modal.getInstance(modalEl);
+    if (inst) inst.hide();
+    if (ttPendingDeleteForm) ttPendingDeleteForm.submit();
+  }
+</script>
+<script>
+(function () {
+  var PER_PAGE = 10;
+  var body = document.getElementById('ttListBody');
+  if (!body) return;
+  var rows = Array.prototype.slice.call(body.querySelectorAll('.tt-row'));
+  var yearSel = document.getElementById('ttFilterYear');
+  var groupSel = document.getElementById('ttFilterGroup');
+  var statusSel = document.getElementById('ttFilterStatus');
+  var searchInput = document.getElementById('ttFilterSearch');
+  var info = document.getElementById('ttPageInfo');
+  var pag = document.getElementById('ttPagination');
+  var currentPage = 1;
+
+  function filtered() {
+    var y = yearSel ? yearSel.value : '';
+    var g = groupSel ? groupSel.value : '';
+    var s = statusSel ? statusSel.value : '';
+    var q = (searchInput ? searchInput.value : '').toLowerCase().trim();
+    return rows.filter(function (r) {
+      if (y && r.dataset.year !== y) return false;
+      if (g && r.dataset.group !== g) return false;
+      if (s && r.dataset.status !== s) return false;
+      if (q && (r.dataset.name || '').indexOf(q) === -1) return false;
+      return true;
+    });
+  }
+
+  function render() {
+    var list = filtered();
+    var total = list.length;
+    var pages = Math.max(1, Math.ceil(total / PER_PAGE));
+    if (currentPage > pages) currentPage = pages;
+    var start = (currentPage - 1) * PER_PAGE;
+    var end = start + PER_PAGE;
+    rows.forEach(function (r) { r.style.display = 'none'; });
+    list.slice(start, end).forEach(function (r, i) {
+      r.style.display = '';
+      var idx = r.querySelector('.tt-idx');
+      if (idx) idx.textContent = (start + i + 1);
+    });
+    // empty row handling
+    var empty = body.querySelector('.tt-empty');
+    if (empty) empty.style.display = (total === 0) ? '' : 'none';
+
+    if (info) info.textContent = total ? ('Showing ' + (start + 1) + '-' + Math.min(end, total) + ' of ' + total) : 'No results';
+    if (pag) {
+      pag.innerHTML = '';
+      if (pages <= 1) return;
+      var nav = document.createElement('nav');
+      var ul = document.createElement('ul');
+      ul.className = 'pagination pagination-sm mb-0 justify-content-center';
+      function li(label, page, disabled, active) {
+        var l = document.createElement('li');
+        l.className = 'page-item' + (disabled ? ' disabled' : '') + (active ? ' active' : '');
+        var a = document.createElement('a');
+        a.className = 'page-link';
+        a.href = '#';
+        a.textContent = label;
+        a.addEventListener('click', function (e) {
+          e.preventDefault();
+          if (disabled) return;
+          currentPage = page;
+          render();
+        });
+        l.appendChild(a);
+        return l;
+      }
+      ul.appendChild(li('Prev', currentPage - 1, currentPage === 1, false));
+      for (var p = 1; p <= pages; p++) {
+        if (pages > 7 && Math.abs(p - currentPage) > 2 && p !== 1 && p !== pages) continue;
+        ul.appendChild(li(String(p), p, false, p === currentPage));
+      }
+      ul.appendChild(li('Next', currentPage + 1, currentPage === pages, false));
+      nav.appendChild(ul);
+      pag.appendChild(nav);
+    }
+  }
+
+  [yearSel, groupSel, statusSel].forEach(function (el) {
+    if (el) el.addEventListener('change', function () { currentPage = 1; render(); });
+  });
+  if (searchInput) searchInput.addEventListener('input', function () { currentPage = 1; render(); });
+  render();
+})();
+</script>
 <?php layout_end(); ?>

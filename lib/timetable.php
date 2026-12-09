@@ -92,6 +92,34 @@ function tt_assignment_for(array $map, $class_id, $subject_id, $stream = '') {
     return $map[$base . ':'] ?? ($map[$base] ?? null);
 }
 
+/** Walimu wote waliogawiwa somo hili (shared teachers) kwa ajili ya conflict checks. */
+function tt_assignment_teacher_ids($school_id, $class_id, $subject_id, $stream = '') {
+    static $cache = [];
+    $school_id = (int)$school_id;
+    $class_id = (int)$class_id;
+    $subject_id = (int)$subject_id;
+    $stream = trim((string)$stream);
+    $key = $school_id . '|' . $class_id . '|' . $subject_id . '|' . mb_strtolower($stream);
+    if (array_key_exists($key, $cache)) return $cache[$key];
+    $ids = [];
+    try {
+        $sql = "SELECT ta.teacher_id, ta.stream
+                FROM teacher_assignments ta
+                JOIN users u ON u.id = ta.teacher_id
+                WHERE ta.class_id = ? AND ta.subject_id = ? AND u.active = 1";
+        $params = [$class_id, $subject_id];
+        if ($school_id > 0) { $sql .= " AND u.school_id = ?"; $params[] = $school_id; }
+        foreach (q_all($sql, $params) as $r) {
+            $st = trim((string)($r['stream'] ?? ''));
+            if ($st === '' || $stream === '' || strcasecmp($st, $stream) === 0) {
+                $tid = (int)($r['teacher_id'] ?? 0);
+                if ($tid > 0) $ids[$tid] = $tid;
+            }
+        }
+    } catch (Exception $e) { /* ignore */ }
+    return $cache[$key] = array_values($ids);
+}
+
 function tt_groups() {
     return [
         'ordinary' => 'Ordinary (O-Level)',
@@ -431,8 +459,11 @@ function tt_plan_remedial(array $config, array $need, array $assignMap, array $s
                     foreach ($pools[$family] as $sid) {
                         if (!empty($today[$sid])) continue; // somo moja kwa siku
                         $a = tt_assignment_for($assignMap, $cid, $sid, $stream);
-                        $tid = $a ? (int)$a['teacher_id'] : 0;
-                        if ($tid && !empty($busy[$day][$no][$tid])) continue;
+                        $tids = tt_assignment_teacher_ids((int)($config['school_id'] ?? 0), $cid, $sid, $stream);
+                        if (!$tids && $a && !empty($a['teacher_id'])) $tids = [(int)$a['teacher_id']];
+                        $clash = false;
+                        foreach ($tids as $tid) { if (!empty($busy[$day][$no][(int)$tid])) { $clash = true; break; } }
+                        if ($clash) continue;
                         $score = [$given[$sid], mt_rand()];
                         if ($bestScore === null || $score < $bestScore) {
                             $pick = $sid;
@@ -445,6 +476,8 @@ function tt_plan_remedial(array $config, array $need, array $assignMap, array $s
 
                 $a = tt_assignment_for($assignMap, $cid, $pick, $stream);
                 $tid = $a ? (int)$a['teacher_id'] : 0;
+                $tids = tt_assignment_teacher_ids((int)($config['school_id'] ?? 0), $cid, $pick, $stream);
+                if (!$tids && $tid) $tids = [$tid];
                 $entries[] = [
                     'class_id' => $cid,
                     'subject_id' => $pick,
@@ -457,7 +490,7 @@ function tt_plan_remedial(array $config, array $need, array $assignMap, array $s
                 ];
                 $given[$pick] = ($given[$pick] ?? 0) + 1;
                 $today[$pick] = true;
-                if ($tid) $busy[$day][$no][$tid] = true;
+                foreach ($tids as $bt) { $bt = (int)$bt; if ($bt) $busy[$day][$no][$bt] = true; }
                 $k++;
             }
         }
@@ -552,6 +585,24 @@ function tt_find_latest($school_id, $year_id, $group, $status, $teacher_id = 0) 
     return q_one($sql, $p);
 }
 
+/**
+ * Orodha ya ratiba za shule, kwa vichujio vya hiari (mwaka, kundi, status, mwalimu).
+ * $year_id = 0 au $group/$status = 'all' humaanisha hakuna kichujio.
+ */
+function tt_list($school_id, $year_id = 0, $group = 'all', $status = 'all', $teacher_id = 0) {
+    $sql = 'SELECT t.* FROM timetables t WHERE t.school_id = ?';
+    $p = [(int)$school_id];
+    if ($year_id) { $sql .= ' AND t.academic_year_id = ?'; $p[] = (int)$year_id; }
+    if ($group !== 'all') { $sql .= ' AND t.group_level = ?'; $p[] = $group; }
+    if ($status !== 'all') { $sql .= ' AND t.status = ?'; $p[] = $status; }
+    if ($teacher_id) {
+        $sql .= ' AND EXISTS (SELECT 1 FROM timetable_entries e WHERE e.timetable_id = t.id AND e.teacher_id = ?)';
+        $p[] = (int)$teacher_id;
+    }
+    $sql .= ' ORDER BY t.created_at DESC, t.id DESC';
+    return q_all($sql, $p);
+}
+
 function tt_teacher_has($timetable_id, $teacher_id) {
     return (bool)q_val('SELECT 1 FROM timetable_entries WHERE timetable_id = ? AND teacher_id = ? LIMIT 1',
                        [(int)$timetable_id, (int)$teacher_id]);
@@ -590,7 +641,11 @@ function tt_save($school_id, $year_id, array $data, array $requirements, array $
                   [$id, (int)$r['class_id'], (int)$r['subject_id'], (int)$r['periods_per_week']]);
             }
         }
+        $seenSlots = [];
         foreach ($entries as $e) {
+            $slotKey = (int)$e['class_id'] . '|' . (string)($e['stream'] ?? '') . '|' . (string)$e['day'] . '|' . (int)$e['period_no'];
+            if (isset($seenSlots[$slotKey])) continue; // dedupe to avoid uq_tte_slot_stream clash
+            $seenSlots[$slotKey] = true;
             if ($withStream) {
                 q('INSERT INTO timetable_entries
                    (timetable_id, class_id, subject_id, stream, teacher_id, day, period_no, start_time, end_time)
@@ -613,6 +668,93 @@ function tt_save($school_id, $year_id, array $data, array $requirements, array $
     }
 }
 
+/**
+ * Regenerate timetable entries in place (keeps same timetable row/id/status).
+ * @return array{ok:bool,message:string,id:int}
+ */
+function tt_regenerate($id, $school_id) {
+    $tt = tt_load((int)$id, (int)$school_id);
+    if (!$tt) return ['ok' => false, 'message' => 'Timetable not found.', 'id' => 0];
+
+    $group = (string)($tt['group_level'] ?? 'ordinary');
+    $classes = tt_classes_for_group($group);
+    $classMap = [];
+    foreach ($classes as $c) $classMap[(int)$c['id']] = $c;
+    $cfg = tt_config_from_row($tt);
+
+    $requirements = [];
+    foreach (($tt['requirements'] ?? []) as $r) {
+        $requirements[] = [
+            'class_id' => (int)$r['class_id'],
+            'subject_id' => (int)$r['subject_id'],
+            'stream' => (string)($r['stream'] ?? ''),
+            'periods_per_week' => (int)$r['periods_per_week'],
+        ];
+    }
+
+    $data = [
+        'group' => $group,
+        'sessions_per_day' => (int)($tt['sessions_per_day'] ?? 0),
+        'session_duration' => (int)($tt['session_duration'] ?? 0),
+        'start_time' => substr((string)($tt['start_time'] ?? ''), 0, 5),
+        'end_time' => substr((string)($tt['end_time'] ?? ''), 0, 5),
+        'include_saturday' => !empty($tt['include_saturday']) ? 1 : 0,
+        'include_sunday' => !empty($tt['include_sunday']) ? 1 : 0,
+        'days' => $cfg['days'] ?? [],
+        'breaks' => $cfg['breaks'] ?? [],
+        'events' => $cfg['events'] ?? [],
+        'slots' => $cfg['slots'] ?? [],
+        'capacity' => tt_capacity($cfg),
+        'streams' => [],
+        'requirements' => $requirements,
+        'classes' => $classMap,
+        'rules' => $cfg['rules'] ?? [],
+    ];
+
+    $assignMap = teaching_assignments_map((int)$school_id);
+    $result = tt_generate($data, $assignMap, (int)$school_id);
+    if (empty($result['ok'])) {
+        $errs = implode(' ', (array)($result['errors'] ?? ['Could not regenerate timetable.']));
+        return ['ok' => false, 'message' => $errs, 'id' => (int)$id];
+    }
+
+    $entries = (array)($result['entries'] ?? []);
+    $withStream = tt_streams_installed();
+    $seenSlots = [];
+    $clean = [];
+    foreach ($entries as $e) {
+        $slotKey = (int)($e['class_id'] ?? 0) . '|' . (string)($e['stream'] ?? '') . '|' . (string)($e['day'] ?? '') . '|' . (int)($e['period_no'] ?? 0);
+        if ($slotKey === '0||0' || isset($seenSlots[$slotKey])) continue;
+        $seenSlots[$slotKey] = true;
+        $clean[] = $e;
+    }
+
+    db()->beginTransaction();
+    try {
+        q('DELETE FROM timetable_entries WHERE timetable_id = ?', [(int)$id]);
+        foreach ($clean as $e) {
+            if ($withStream) {
+                q('INSERT INTO timetable_entries
+                   (timetable_id, class_id, subject_id, stream, teacher_id, day, period_no, start_time, end_time)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+                  [(int)$id, (int)$e['class_id'], (int)$e['subject_id'], (string)($e['stream'] ?? ''), ((int)($e['teacher_id'] ?? 0)) ?: null,
+                   $e['day'], (int)$e['period_no'], $e['start'], $e['end']]);
+            } else {
+                q('INSERT INTO timetable_entries
+                   (timetable_id, class_id, subject_id, teacher_id, day, period_no, start_time, end_time)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+                  [(int)$id, (int)$e['class_id'], (int)$e['subject_id'], ((int)($e['teacher_id'] ?? 0)) ?: null,
+                   $e['day'], (int)$e['period_no'], $e['start'], $e['end']]);
+            }
+        }
+        db()->commit();
+        return ['ok' => true, 'message' => 'Timetable regenerated successfully.', 'id' => (int)$id];
+    } catch (Exception $e) {
+        db()->rollBack();
+        return ['ok' => false, 'message' => $e->getMessage(), 'id' => (int)$id];
+    }
+}
+
 /** Chapisha ratiba: iwe Active, na ratiba nyingine za kundi hilo ziwe Archived. */
 function tt_publish($id, $school_id) {
     $tt = q_one('SELECT * FROM timetables WHERE id = ? AND school_id = ?', [(int)$id, (int)$school_id]);
@@ -624,6 +766,25 @@ function tt_publish($id, $school_id) {
           [(int)$school_id, (int)$tt['academic_year_id'], $tt['group_level'], (int)$id]);
         q("UPDATE timetables SET status = 'Active', published_at = NOW() WHERE id = ? AND school_id = ?",
           [(int)$id, (int)$school_id]);
+        db()->commit();
+        return true;
+    } catch (Exception $e) {
+        db()->rollBack();
+        throw $e;
+    }
+}
+
+/** Futa ratiba na data zake zote. */
+function tt_delete($id, $school_id) {
+    $id = (int)$id;
+    $school_id = (int)$school_id;
+    $tt = q_one('SELECT id FROM timetables WHERE id = ? AND school_id = ?', [$id, $school_id]);
+    if (!$tt) return false;
+    db()->beginTransaction();
+    try {
+        q('DELETE FROM timetable_entries WHERE timetable_id = ?', [$id]);
+        q('DELETE FROM timetable_requirements WHERE timetable_id = ?', [$id]);
+        q('DELETE FROM timetables WHERE id = ? AND school_id = ?', [$id, $school_id]);
         db()->commit();
         return true;
     } catch (Exception $e) {
@@ -1084,8 +1245,9 @@ function tt_validate_input(array $in, $school_id) {
  *
  * @return array{ok:bool, entries:array, assigned:int, required:int, errors:array}
  */
-function tt_generate(array $data, array $assignMap = []) {
+function tt_generate(array $data, array $assignMap = [], $school_id = 0) {
     $classes = $data['classes'] ?? [];
+    $school_id = (int)$school_id;
     // Mbegu ya random kwa kila ubunifu: ratiba (na remedial) hubadilika kila mara.
     $seedBase = random_int(1000, 999999);
     $requirements = $data['requirements'] ?? [];
@@ -1093,6 +1255,7 @@ function tt_generate(array $data, array $assignMap = []) {
         'days' => $data['days'],
         'slots' => $data['slots'],
         'events' => $data['events'],
+        'school_id' => $school_id,
     ];
 
     // Masomo yanayohitajika kwa kila darasa + stream (entity).
@@ -1184,6 +1347,8 @@ function tt_generate(array $data, array $assignMap = []) {
             $tasks[$ekey] = [];
             foreach ($ent['subjects'] as $sid => $n) {
                 $a = tt_assignment_for($assignMap, $cid, $sid, $stream);
+                $teacherIds = tt_assignment_teacher_ids($school_id, $cid, $sid, $stream);
+                if (!$teacherIds && $a && !empty($a['teacher_id'])) $teacherIds = [(int)$a['teacher_id']];
                 $sub = $subjectInfo[$sid] ?? ['name' => 'SUBJECT', 'abbr' => ''];
                 $dayCountTarget = max(1, (int)ceil($n / max(1, count($data['days']))));
                 $tasks[$ekey][$sid] = [
@@ -1191,6 +1356,7 @@ function tt_generate(array $data, array $assignMap = []) {
                     'name' => (string)$sub['name'],
                     'abbr' => (string)($sub['abbr'] ?? ''),
                     'teacher_id' => $a ? (int)$a['teacher_id'] : 0,
+                    'teacher_ids' => array_values(array_unique(array_filter(array_map('intval', $teacherIds)))),
                     'teacher' => $a ? (string)$a['full_name'] : '',
                     'left' => $n,
                     // Vipindi double: jozi = intdiv(n,2), kilichobaki ni single.
@@ -1230,7 +1396,8 @@ function tt_generate(array $data, array $assignMap = []) {
             $tasks[$ekey][$sid]['left']--;
             $tasks[$ekey][$sid]['day'][$day] = ($tasks[$ekey][$sid]['day'][$day] ?? 0) + 1;
             $units[$ekey][$sid][$day] = ($units[$ekey][$sid][$day] ?? 0) + 1;
-            if ($t['teacher_id']) $busy[$day][(int)$slot['no']][(int)$t['teacher_id']] = true;
+            $tids = !empty($t['teacher_ids']) ? $t['teacher_ids'] : ((int)$t['teacher_id'] ? [(int)$t['teacher_id']] : []);
+            foreach ($tids as $tid) { $busy[$day][(int)$slot['no']][(int)$tid] = true; }
             $lastSid[$ekey][$day] = (int)$sid;
         };
 
@@ -1249,8 +1416,12 @@ function tt_generate(array $data, array $assignMap = []) {
                     $last = $lastSid[$ekey][$day] ?? 0;
                     foreach ($tasks[$ekey] as $sid => $t) {
                         if ($t['dbl'] <= 0 || $t['left'] < 2) continue;
-                        $tid = (int)$t['teacher_id'];
-                        if ($tid && (!empty($busy[$day][(int)$s1['no']][$tid]) || !empty($busy[$day][(int)$s2['no']][$tid]))) continue;
+                        $tids = !empty($t['teacher_ids']) ? $t['teacher_ids'] : ((int)$t['teacher_id'] ? [(int)$t['teacher_id']] : []);
+                        $clash = false;
+                        foreach ($tids as $tid) {
+                            if (!empty($busy[$day][(int)$s1['no']][$tid]) || !empty($busy[$day][(int)$s2['no']][$tid])) { $clash = true; break; }
+                        }
+                        if ($clash) continue;
                         $u = $units[$ekey][$sid][$day] ?? 0;
                         if ($u >= $t['cap']) continue;
 
@@ -1290,8 +1461,12 @@ function tt_generate(array $data, array $assignMap = []) {
 
                     foreach ($tasks[$ekey] as $sid => $t) {
                         if ($t['left'] <= 0) continue;
-                        $tid = (int)$t['teacher_id'];
-                        if ($tid && !empty($busy[$day][(int)$slot['no']][$tid])) continue;
+                        $tids = !empty($t['teacher_ids']) ? $t['teacher_ids'] : ((int)$t['teacher_id'] ? [(int)$t['teacher_id']] : []);
+                        $clash = false;
+                        foreach ($tids as $tid) {
+                            if (!empty($busy[$day][(int)$slot['no']][$tid])) { $clash = true; break; }
+                        }
+                        if ($clash) continue;
                         $dc = $t['day'][$day] ?? 0;
                         if ($dc >= $t['cap']) continue;
 
@@ -1313,8 +1488,12 @@ function tt_generate(array $data, array $assignMap = []) {
                     if ($pick === null) {
                         foreach ($tasks[$ekey] as $sid => $t) {
                             if ($t['left'] <= 0) continue;
-                            $tid = (int)$t['teacher_id'];
-                            if ($tid && !empty($busy[$day][(int)$slot['no']][$tid])) continue;
+                            $tids = !empty($t['teacher_ids']) ? $t['teacher_ids'] : ((int)$t['teacher_id'] ? [(int)$t['teacher_id']] : []);
+                            $clash = false;
+                            foreach ($tids as $tid) {
+                                if (!empty($busy[$day][(int)$slot['no']][$tid])) { $clash = true; break; }
+                            }
+                            if ($clash) continue;
                             $singles = $t['left'] - 2 * $t['dbl'];
                             $score = [
                                 'single' => $singles > 0 ? 0 : 1,
@@ -1354,8 +1533,12 @@ function tt_generate(array $data, array $assignMap = []) {
                         $last = $lastSid[$ekey][$day] ?? 0;
                         foreach ($tasks[$ekey] as $sid => $t) {
                             if ($t['left'] <= 0) continue;
-                            $tid = (int)$t['teacher_id'];
-                            if ($tid && !empty($busy[$day][(int)$slot['no']][$tid])) continue;
+                            $tids = !empty($t['teacher_ids']) ? $t['teacher_ids'] : ((int)$t['teacher_id'] ? [(int)$t['teacher_id']] : []);
+                            $clash = false;
+                            foreach ($tids as $tid) {
+                                if (!empty($busy[$day][(int)$slot['no']][$tid])) { $clash = true; break; }
+                            }
+                            if ($clash) continue;
                             $score = [
                                 'left' => -$t['left'],
                                 'dc' => $t['day'][$day] ?? 0,
@@ -1572,6 +1755,32 @@ function tt_build_matrix(array $tt, array $classes, array $opts = []) {
         }
     }
 
+    // Kwa ratiba ya mwalimu mmoja: pia onyesha vipindi vya somo aliloshare/amegawiwa.
+    $teacherAssignKeys = null;
+    if ($teacherId > 0) {
+        $teacherAssignKeys = ['any' => [], 'stream' => []];
+        try {
+            $ar = q_all("SELECT ta.class_id, ta.subject_id, ta.stream
+                FROM teacher_assignments ta
+                JOIN users u ON u.id = ta.teacher_id
+                WHERE ta.teacher_id = ? AND u.school_id = ?", [$teacherId, (int)($tt['school_id'] ?? 0)]);
+            foreach ($ar as $a) {
+                $cid = (int)$a['class_id']; $sid = (int)$a['subject_id']; $st = trim((string)($a['stream'] ?? ''));
+                if ($st === '') $teacherAssignKeys['any'][$cid . '|' . $sid] = true;
+                else $teacherAssignKeys['stream'][$cid . '|' . $sid . '|' . $st] = true;
+            }
+        } catch (Exception $e) { $teacherAssignKeys = null; }
+    }
+    $teacherMatches = function ($e) use ($teacherId, $teacherAssignKeys) {
+        if ($teacherId <= 0) return true;
+        if ((int)($e['teacher_id'] ?? 0) === $teacherId) return true;
+        if (!is_array($teacherAssignKeys)) return false;
+        $cid = (int)($e['class_id'] ?? 0); $sid = (int)($e['subject_id'] ?? 0); $st = trim((string)($e['stream'] ?? ''));
+        if (isset($teacherAssignKeys['any'][$cid . '|' . $sid])) return true;
+        if (isset($teacherAssignKeys['stream'][$cid . '|' . $sid . '|' . $st])) return true;
+        return false;
+    };
+
     // Chagua safu zenye vipindi vinavyolingana na vichujio
     $keep = [];
     foreach ($entityRows as $row) {
@@ -1583,7 +1792,7 @@ function tt_build_matrix(array $tt, array $classes, array $opts = []) {
             if (empty($idx[$key][$day])) continue;
             foreach ($idx[$key][$day] as $e) {
                 if ($subjectId && (int)$e['subject_id'] !== $subjectId) continue;
-                if ($teacherId && (int)(($e['teacher_id'] ?? 0)) !== $teacherId) continue;
+                if (!$teacherMatches($e)) continue;
                 $match = true;
                 break 2;
             }
@@ -1630,15 +1839,31 @@ function tt_build_matrix(array $tt, array $classes, array $opts = []) {
                 $e = $idx[$key][$day][(int)$col['no']] ?? null;
                 if ($e) {
                     if ($subjectId && (int)$e['subject_id'] !== $subjectId) $e = null;
-                    elseif ($teacherId && (int)($e['teacher_id'] ?? 0) !== $teacherId) $e = null;
+                    elseif ($teacherId > 0 && !$teacherMatches($e)) $e = null;
                 }
                 if ($e) {
                     $sub = $subjectNames[(int)$e['subject_id']] ?? ['name' => 'SUBJECT', 'abbr' => ''];
-                    $tFull = $teacherNames[(int)($e['teacher_id'] ?? 0)] ?? '';
-                    $e['name'] = (string)$sub['name'];
+                    $e['name'] = (string)($sub['name'] ?? 'SUBJECT');
                     $e['abbr'] = (string)($sub['abbr'] ?? '');
-                    $e['teacher'] = $tFull;
-                    $e['teacher_short'] = $tFull !== '' ? teaching_short_name($tFull) : '';
+                    // Pata walimu wote waasiliye himativi kwenye class + subject + stream hili
+                    $assignedNames = [];
+                    try {
+                        $rowsA = q_all("SELECT u.full_name FROM teacher_assignments ta JOIN users u ON u.id = ta.teacher_id WHERE u.school_id = ? AND ta.class_id = ? AND ta.subject_id = ? AND ta.stream IN ('', ?)", [(int)($tt['school_id'] ?? 0), (int)$e['class_id'], (int)$e['subject_id'], trim((string)($e['stream'] ?? ''))]);
+                        foreach ($rowsA as $ra) {
+                            $name = (string)$ra['full_name'];
+                            if (!in_array($name, $assignedNames, true)) $assignedNames[] = $name;
+                        }
+                    } catch (Exception $ex) {}
+                    // Fallback kama haipo teacher_assignments
+                    if (empty($assignedNames) && $e['teacher_id']) {
+                        $tFull = $teacherNames[(int)$e['teacher_id']] ?? '';
+                        if ($tFull !== '') $assignedNames[] = $tFull;
+                    }
+                    // Join all teacher names with ' | '
+                    $e['teacher'] = implode(' | ', $assignedNames);
+                    $shorts = [];
+                    foreach ($assignedNames as $an) $shorts[] = teaching_short_name($an);
+                    $e['teacher_short'] = implode(' | ', array_filter($shorts));
                     $name = (string)$e['name'];
                     $stats[$name] = ($stats[$name] ?? 0) + 1;
                 }
@@ -1711,10 +1936,20 @@ function tt_css() {
 .tt-table .tt-sess{width:76px}
 .tt-table .tt-break-col{width:26px}
 .tt-table td.tt-day{background:#f0f6ff;color:#12326e;font-weight:800;font-size:9px;letter-spacing:.6px;text-transform:uppercase;border-color:#dbe6fb}
-.tt-table td.tt-form{background:#f9fcff;color:#12233d;font-weight:700;font-size:8.5px}
-.tt-table td.tt-cell{height:46px;font-size:8.5px;white-space:normal;line-height:1.18;background:#fff}
-.tt-table tbody tr:nth-child(even) td.tt-cell{background:#f8fbff}
-.tt-table td.tt-cell:hover{background:#eef5ff}
+.tt-table td.tt-form{background:#f9fcff;color:#12233d;font-weight:700;font-size:8.5px}.tt-table td.tt-cell{height:46px;font-size:8.5px;white-space:normal;line-height:1.18;background:#fff}
+			.tt-table tbody tr:nth-child(even) td.tt-cell{background:#f8fbff}
+			.tt-table td.tt-cell:hover{background:#eef5ff}
+			/* Teacher color classes - each teacher gets a distinct color */
+			.tt-teacher-1{background:#e3f2fd!important}
+			.tt-teacher-2{background:#bbdefb!important}
+			.tt-teacher-3{background:#90caf9!important}
+			.tt-teacher-4{background:#64b5f6!important}
+			.tt-teacher-5{background:#42a5f5!important}
+			.tt-teacher-6{background:#2196f3!important}
+			.tt-teacher-7{background:#1e88e5!important}
+			.tt-teacher-8{background:#1976d2!important}
+			.tt-teacher-9{background:#1565c0!important}
+			.tt-teacher-10{background:#0d47a1!important}
 .tt-table td.tt-empty{background:#fff}
 .tt-table td.tt-remedial{background:#eff8f2}
 .tt-table tbody tr:nth-child(even) td.tt-remedial{background:#e8f4ec}
@@ -1730,6 +1965,9 @@ function tt_css() {
 .tt-table td.tt-break,.tt-table td.tt-event{background:#fff6de;font-weight:800;font-size:8px;color:#8a5a00;border-color:#f1dfae}
 .tt-table td.tt-event-empty{background:#fcfdff}
 .tt-table td.tt-event-cell{background:#fdf1e7;border:1px dashed #c9763f!important}
+.tt-table td.tt-event-main{border-right:0!important}
+.tt-table td.tt-event-part{border-left:0!important}
+.tt-table td.tt-event-mid{border-right:0!important}
 .tt-table .tt-event-name{font-family:Georgia,"Times New Roman",serif;font-style:italic;font-weight:700;font-size:9px;color:#8a2c2c;letter-spacing:.4px;text-transform:uppercase;line-height:1.2}
 .tt-table .tt-event-time{font-family:Georgia,"Times New Roman",serif;font-size:7px;color:#a0603c;margin-top:2px}
 .tt-vert{writing-mode:vertical-rl;text-orientation:mixed;transform:rotate(180deg);white-space:nowrap;letter-spacing:.6px;text-transform:uppercase}
@@ -1745,7 +1983,9 @@ function tt_css() {
 .tt-table.tt-pdf{table-layout:fixed;width:100%}
 .tt-table.tt-pdf thead{display:table-header-group}
 .tt-table.tt-pdf tr{page-break-inside:avoid;break-inside:avoid}
-.tt-page-break{page-break-after:always;break-after:page}
+.tt-table.tt-pdf thead{display:table-header-group}
+.tt-table.tt-pdf tbody{page-break-inside:auto}
+.tt-page-break{page-break-before:always;break-before:page}
 .tt-page{page-break-inside:auto}
 .tt-table.tt-pdf td.tt-break{border-top:none;border-bottom:none}
 .tt-table.tt-pdf .tt-form{width:86px}
@@ -1792,7 +2032,7 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
             if (($col['type'] ?? '') === 'session') {
                 $out .= '<th' . (!empty($col['remedial']) ? ' class="tt-rem-head"' : '') . '>' . h((string)$col['label']) . '</th>';
             } else {
-                $label = $forPdf ? (string)($col['name'] ?? 'BREAK') : 'B';
+                $label = 'B';
                 $out .= '<th rowspan="2" class="tt-break-head" title="' . h(($col['name'] ?? 'BREAK') . ' ' . $col['start_text'] . '-' . $col['end_text']) . '">'
                       . h($label)
                       . '<small>' . h($col['start_text']) . '<br>' . h($col['end_text']) . '</small></th>';
@@ -1843,10 +2083,25 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
                     // Tukio limeunganishwa kulingana na muda wake: safu zote
                     // zinazoguswa + madarasa yote ya siku hiyo.
                     if ($ri === 0) {
-                        $out .= '<td colspan="' . (int)$evSpan['span'] . '" rowspan="' . $span . '" class="tt-event-cell">'
-                              . '<div class="tt-event-name">' . h((string)$evSpan['name']) . '</div>'
-                              . '<div class="tt-event-time">' . h($evSpan['start_text'] . ' - ' . $evSpan['end_text']) . '</div>'
-                              . '</td>';
+                        $evCols = max(1, (int)$evSpan['span']);
+                        if ($pdf && $evCols > 1) {
+                            // Dompdf haichanganyi colspan na rowspan vizuri; tumia
+                            // seli za rowspan peke yake na kuunganisha kwa CSS.
+                            for ($ep = 0; $ep < $evCols; $ep++) {
+                                $partClass = 'tt-event-cell' . ($ep === 0 ? ' tt-event-main' : ' tt-event-part') . ($ep > 0 && $ep < $evCols - 1 ? ' tt-event-mid' : '');
+                                $out .= '<td rowspan="' . $span . '" class="' . $partClass . '">';
+                                if ($ep === 0) {
+                                    $out .= '<div class="tt-event-name">' . h((string)$evSpan['name']) . '</div>'
+                                          . '<div class="tt-event-time">' . h($evSpan['start_text'] . ' - ' . $evSpan['end_text']) . '</div>';
+                                }
+                                $out .= '</td>';
+                            }
+                        } else {
+                            $out .= '<td colspan="' . $evCols . '" rowspan="' . $span . '" class="tt-event-cell">'
+                                  . '<div class="tt-event-name">' . h((string)$evSpan['name']) . '</div>'
+                                  . '<div class="tt-event-time">' . h($evSpan['start_text'] . ' - ' . $evSpan['end_text']) . '</div>'
+                                  . '</td>';
+                        }
                     }
                     continue;
                 }
@@ -1857,8 +2112,9 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
                     if ($pdf) {
                         // PDF: kila safu inapata cell yake ya mapumziko ili
                         // safu za break (Tea/Lunch) zisipotee wala kuvurugika
-                        // wakati wa pagination; kichwa huonyesha jina.
-                        $out .= '<td class="tt-break"></td>';
+                        // wakati wa pagination; andika jina la mapumziko kwenye cell.
+                        $breakName = str_replace(' ', '<br>', h(strtoupper((string)($col['name'] ?? 'BREAK'))));
+                        $out .= '<td class="tt-break">' . $breakName . '</td>';
                     } elseif (!empty($breakCovered[$ci])) {
                         if ($ri === 0) {
                             $out .= '<td rowspan="' . $span . '" class="tt-break"><div class="tt-vert">' . h((string)$col['name']) . '</div></td>';
@@ -1880,10 +2136,18 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
                     $cell = $classRow['cells'][$ci] ?? null;
                     if (!empty($cell['double_skip'])) continue; // imechukuliwa na double
                     $dspan = !empty($cell['double']) ? 2 : 0;
+                    // Teacher color: use first digit of teacher short name modulo 10 for color cycling
+                    $teacherClass = '';
+                    if ($cell && $cell['teacher_short']) {
+                        $initial = substr($cell['teacher_short'], 0, 1);
+                        if (ctype_digit($initial)) {
+                            $teacherClass = 'tt-teacher-' . ($initial % 10);
+                        }
+                    }
                     $out .= '<td' . ($dspan ? ' colspan="' . $dspan . '"' : '')
                           . ' class="tt-cell' . ($cell ? '' : ' tt-empty')
                           . ($dspan ? ' tt-double' : '')
-                          . (!empty($col['remedial']) ? ' tt-remedial' : '') . '">';
+                          . (!empty($col['remedial']) ? ' tt-remedial' : '') . ($teacherClass ? ' ' . $teacherClass : '') . '">';
                     if ($cell) {
                         $out .= '<div class="tt-subject">' . h($cell['name']) . '</div>';
                         if (!empty($cell['teacher_short'])) $out .= '<div class="tt-teacher">(' . h($cell['teacher_short']) . ')</div>';
@@ -1900,13 +2164,13 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
     };
 
     if ($forPdf) {
-        /* PDF: maudhui yanaendelea kwenye ukurasa mmoja; siku zinafuatana.
-           Maudhui yakizidi ukurasa, yanaendelea kwenye ukurasa wa chini
-           pamoja na kichwa (thead) na muundo wa safu. Siku inayovuka
-           ukurasa inajirudia kwenye ukurasa wa chini kwenye safu ya Day. */
+        /* PDF: jaza page ya kwanza kwanza; siku inayofuata inaweza kuanza hapo
+           na kuendelea page inayofuata ikikosa nafasi (ili kuepuka gap kubwa). */
         $pageHeight = $paper === 'A3' ? 841.89 : 595.28;
-        $usable = $pageHeight - 34.0 - 22.0 - 26.0;
-        $rowsPerPage = max(4, (int)floor($usable / 38.0));
+        $usable = $pageHeight - 24.0;
+        $rowH = $compact ? 18.0 : 20.0;
+        $rowsPerPage = $paper === 'A3' ? 18 : 13; // A4 current view: mpaka 13 rows page 1
+        if ($compact) $rowsPerPage = max($rowsPerPage, 20);
 
         // Safu zote kwa mpangilio (kila safu = darasa moja).
         $flat = [];
@@ -1916,13 +2180,15 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
             }
         }
 
-        // Gawanya kwenye kurasa (hakuna kuvunja siku kwa nguvu, lakini
-        // siku inayovuka ukurasa inajirudia kwenye ukurasa wa chini).
+        // Gawanya kwa kujaza nafasi (flat fill) ili page 1 isibaki na gap.
         $chunks = [];
         $current = [];
         $used = 0;
+        $totalFlat = count($flat);
+        $firstPageRows = $rowsPerPage;
         foreach ($flat as $item) {
-            if ($current && $used >= $rowsPerPage) {
+            $limit = empty($chunks) ? $firstPageRows : $rowsPerPage;
+            if ($current && $used >= $limit) {
                 $chunks[] = $current;
                 $current = [];
                 $used = 0;
@@ -1949,17 +2215,14 @@ function tt_render_table(array $matrix, $forPdf = false, $paper = 'A4') {
                 $segDayRow = $dr;
                 $segDayRow['classes'] = $segClasses;
                 $segDayRow['rowspan'] = $segLen;
-                // Cap event spans to this segment.
-                if (!empty($segDayRow['event_start'])) {
-                    foreach ($segDayRow['event_start'] as $k => $ev) {
-                        $segDayRow['event_start'][$k]['span'] = min((int)$ev['span'], $segLen);
-                    }
-                }
+                // Usipunguze upana wa tukio (periods) kwa urefu wa segment;
+                // span ya event_start ni ufungaji wa vipindi (horizontal),
+                // sio madarasa (vertical). Vertical rowspan imeshapunguzwa hapo juu.
                 $synth[] = $segDayRow;
             }
 
-            $html .= '<div class="tt-page' . ($i < $lastChunk ? ' tt-page-break' : '') . '">'
-                   . '<table class="tt-table tt-pdf">' . $colgroup . $renderHead();
+            $html .= '<div class="tt-page' . ($i > 0 ? ' tt-page-break' : '') . '" style="margin:0;padding:0;">'
+                   . '<table class="tt-table tt-pdf">' . $colgroup . ($i === 0 ? $renderHead() : '');
             foreach ($synth as $dayRow) {
                 $html .= '<tbody class="tt-day-group">' . $renderDay($dayRow, 'pdf') . '</tbody>';
             }
@@ -2210,14 +2473,22 @@ function tt_send_xlsx($filename, $title, $meta, array $matrix, $paper = 'A3', $s
     send_xlsx($wb, $filename);
 }
 
-/** Andika namba za kurasa ("Page 1 of 3") chini katikati ya PDF. */
+/** Andika footer ya PDF: "OASIS PORTAL" katikati, namba ya ukurasa kulia. */
 function tt_pdf_page_numbers($dom, $color = [0.36, 0.42, 0.53]) {
     $canvas = $dom->getCanvas();
     $font = $dom->getFontMetrics()->getFont('DejaVu Sans', 'normal');
-    $label = 'Page {PAGE_NUM} of {PAGE_COUNT}';
-    $width = $dom->getFontMetrics()->getTextWidth($label, $font, 7.5);
-    $x = max(8, ($canvas->get_width() - $width) / 2);
-    $canvas->page_text($x, $canvas->get_height() - 14, $label, $font, 7.5, $color);
+    $size = 7.5;
+    $y = $canvas->get_height() - 14;
+
+    $center = 'OASIS PORTAL';
+    $centerWidth = $dom->getFontMetrics()->getTextWidth($center, $font, $size);
+    $centerX = max(8, ($canvas->get_width() - $centerWidth) / 2);
+    $canvas->page_text($centerX, $y, $center, $font, $size, $color);
+
+    $right = 'Page {PAGE_NUM} of {PAGE_COUNT}';
+    $rightWidth = $dom->getFontMetrics()->getTextWidth($right, $font, $size);
+    $rightX = max(8, $canvas->get_width() - $rightWidth - 18);
+    $canvas->page_text($rightX, $y, $right, $font, $size, $color);
 }
 
 /** Tuma ratiba kama PDF (A4/A3 landscape) kwa Dompdf. */
