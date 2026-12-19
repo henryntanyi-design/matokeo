@@ -103,37 +103,17 @@ if (is_post()) {
             }
         } elseif ($a === 'delete') {
             $id = (int)($_POST['id'] ?? 0);
-            if ((int)q_val('SELECT COUNT(*) FROM scores WHERE subject_id = ?', [$id]) > 0) flash('danger', 'This subject has saved scores; it cannot be deleted.');
-            else { q('DELETE FROM subjects WHERE id = ?', [$id]); flash('success', 'Subject deleted.'); }
+            if ($id) { q('DELETE FROM subjects WHERE id = ?', [$id]); flash('success', 'Subject deleted.'); }
         } elseif ($a === 'bulk_delete') {
             $ids = array_values(array_unique(array_filter(array_map('intval', (array)($_POST['ids'] ?? [])), function ($v) { return $v > 0; })));
             if (!$ids) { flash('danger', 'No subject was selected.'); }
             else {
                 $in = implode(',', array_fill(0, count($ids), '?'));
-                $scored = [];
-                foreach (q_all("SELECT DISTINCT subject_id FROM scores WHERE subject_id IN ($in)", $ids) as $r) $scored[(int)$r['subject_id']] = true;
-                $deletable = []; $blocked = [];
-                foreach ($ids as $sid) { if (isset($scored[$sid])) $blocked[] = $sid; else $deletable[] = $sid; }
-
-                $n = 0;
-                if ($deletable) {
-                    $din = implode(',', array_fill(0, count($deletable), '?'));
-                    db()->beginTransaction();
-                    q("DELETE FROM subjects WHERE id IN ($din)", $deletable);
-                    $n = count($deletable);
-                    db()->commit();
-                }
-                $bnames = [];
-                if ($blocked) {
-                    $bin = implode(',', array_fill(0, count($blocked), '?'));
-                    $bnames = array_column(q_all("SELECT name FROM subjects WHERE id IN ($bin) ORDER BY name", $blocked), 'name');
-                }
-                if ($bnames) {
-                    $msg = '<b>' . $n . '</b> subject(s) deleted. Not deleted because they have saved scores: <b>' . h(implode(', ', $bnames)) . '</b>.';
-                    flash($n ? 'warning' : 'danger', $msg);
-                } else {
-                    flash('success', '<b>' . $n . '</b> subject(s) deleted.');
-                }
+                db()->beginTransaction();
+                q("DELETE FROM subjects WHERE id IN ($in)", $ids);
+                $n = count($ids);
+                db()->commit();
+                flash('success', '<b>' . $n . '</b> subject(s) deleted.');
             }
         } elseif ($a === 'import') {
             if (!isset($_FILES['file']) || $_FILES['file']['error'] !== UPLOAD_ERR_OK) throw new Exception('The file was not uploaded correctly.');
@@ -247,6 +227,41 @@ if ($fs) { $where[] = 's.is_subsidiary = 1'; }
 $rows = q_all('SELECT s.*, (SELECT COUNT(*) FROM class_subjects cs WHERE cs.subject_id = s.id) AS n_cls FROM subjects s' . ($where ? ' WHERE ' . implode(' AND ', $where) : '') . ' ORDER BY s.is_subsidiary, s.name', $args);
 $filtered = $fq !== '' || $fl !== '' || $fs;
 
+if (isset($_GET['export']) && $_GET['export'] === 'excel') {
+    if (!load_vendor()) { http_response_code(500); die('The .xlsx export requires PhpSpreadsheet. Run "composer install".'); }
+    $wb = new \PhpOffice\PhpSpreadsheet\Spreadsheet();
+    $ws = $wb->getActiveSheet();
+    $ws->setTitle('Subjects');
+    $headers = ['#', 'Subject Code', 'Subject Name', 'NECTA Abbreviation', 'Level', 'Subsidiary', 'Linked Classes'];
+    $ws->fromArray($headers, null, 'A1');
+    $ws->getStyle('A1:G1')->applyFromArray([
+        'font' => ['bold' => true, 'color' => ['rgb' => 'FFFFFF']],
+        'fill' => ['fillType' => 'solid', 'startColor' => ['rgb' => '0B3D91']],
+        'borders' => ['allBorders' => ['borderStyle' => 'thin']],
+        'alignment' => ['horizontal' => 'center'],
+    ]);
+    $rnum = 2; $i = 1;
+    foreach ($rows as $s) {
+        $level = ($s['level'] === 'B') ? 'O & A' : (($s['level'] === 'A') ? 'A-Level' : 'O-Level');
+        $ws->setCellValueExplicit('A' . $rnum, (string)$i, \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+        $ws->setCellValueExplicit('B' . $rnum, (string)($s['code'] ?? ''), \PhpOffice\PhpSpreadsheet\Cell\DataType::TYPE_STRING);
+        $ws->setCellValue('C' . $rnum, (string)($s['name'] ?? ''));
+        $ws->setCellValue('D' . $rnum, (string)($s['abbr'] ?? ''));
+        $ws->setCellValue('E' . $rnum, $level);
+        $ws->setCellValue('F' . $rnum, !empty($s['is_subsidiary']) ? 'YES' : 'NO');
+        $ws->setCellValue('G' . $rnum, (int)($s['n_cls'] ?? 0));
+        $rnum++; $i++;
+    }
+    $ws->getStyle('A2:G' . max(2, $rnum - 1))->getBorders()->getAllBorders()->setBorderStyle('thin');
+    $ws->freezePane('A2');
+    $ws->setAutoFilter('A1:G' . max(1, $rnum - 1));
+    foreach (['A' => 6, 'B' => 14, 'C' => 34, 'D' => 20, 'E' => 12, 'F' => 12, 'G' => 14] as $col => $w) $ws->getColumnDimension($col)->setWidth($w);
+    $name = 'SSMIS-subjects';
+    if ($fl !== '') $name .= '-' . strtolower($fl);
+    if ($fs) $name .= '-subsidiary';
+    send_xlsx($wb, $name);
+}
+
 $stat = q_one("SELECT COUNT(*) AS total, COALESCE(SUM(level = 'O'), 0) AS o, COALESCE(SUM(level = 'A'), 0) AS a, COALESCE(SUM(level = 'B'), 0) AS b, COALESCE(SUM(is_subsidiary = 1), 0) AS sub FROM subjects");
 $nTotal = (int)$stat['total']; $nO = (int)$stat['o']; $nA = (int)$stat['a']; $nB = (int)$stat['b']; $nSub = (int)$stat['sub'];
 layout_start('Subjects', 'subjects'); ?>
@@ -273,6 +288,43 @@ layout_start('Subjects', 'subjects'); ?>
 .sbj-stat .l{font-size:.66rem;text-transform:uppercase;letter-spacing:.045em;color:#8a99b0;font-weight:800;margin-top:2px}
 .sbj-toolbar{background:#fff;border:1px solid #e8eef9;border-radius:14px;padding:12px 14px;box-shadow:0 2px 10px rgba(11,61,145,.05);margin-bottom:16px}
 .sbj-card{background:#fff;border:1px solid #e8eef9;border-radius:16px;box-shadow:0 2px 12px rgba(11,61,145,.06);overflow:hidden}
+.sbj-bulk{background:#fff;border:1px solid #e8eef9;border-radius:16px;box-shadow:0 2px 12px rgba(11,61,145,.06);padding:18px 20px}
+.sbj-bulk .blk-head{display:flex;gap:14px;align-items:flex-start}
+.sbj-bulk .blk-ic{flex:0 0 42px;width:42px;height:42px;border-radius:12px;background:#eaf7ef;color:#1f8a4c;display:flex;align-items:center;justify-content:center;font-size:1.25rem}
+.sbj-bulk .blk-copy{min-width:0}
+.sbj-bulk .blk-title{font-size:.98rem;font-weight:800;color:#16203a;margin:0 0 4px;line-height:1.3}
+.sbj-bulk .blk-sub{font-size:.82rem;color:#7a8698;margin:0;line-height:1.55;max-width:640px}
+.sbj-bulk .blk-sub b{color:#51607a}
+.sbj-bulk .blk-steps{display:flex;flex-wrap:wrap;align-items:center;gap:7px;margin-top:10px;font-size:.76rem;color:#7a8698}
+.sbj-bulk .blk-steps span{display:inline-flex;align-items:center;gap:6px}
+.sbj-bulk .blk-steps b{width:17px;height:17px;border-radius:50%;background:#eef3fb;color:#2c6ed5;font-size:.66rem;font-weight:800;display:inline-flex;align-items:center;justify-content:center}
+.sbj-bulk .blk-steps .sep{color:#c6d1e2}
+.sbj-bulk .blk-form{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:16px;padding-top:14px;border-top:1px dashed #e8eef9}
+.sbj-bulk .blk-file{flex:1 1 260px;min-width:200px;padding:.32rem .6rem}
+.sbj-bulk .blk-btn{--bs-btn-padding-y:.36rem;--bs-btn-padding-x:.85rem;--bs-btn-font-size:.8rem;border-radius:8px;font-weight:700;white-space:nowrap}
+.sbj-err{border:0;border-radius:16px;box-shadow:0 24px 60px -30px rgba(11,30,70,.45)}
+.sbj-err .modal-header{align-items:flex-start;gap:10px;border-bottom:1px solid #f1e4e4;padding:18px 20px;background:#fff8f8}
+.sbj-err .modal-title{font-size:1rem;font-weight:800;color:#8c1d1d;margin:0}
+.sbj-err .err-sub{font-size:.78rem;color:#a17070;margin-top:2px}
+.sbj-err .err-ic{width:38px;height:38px;border-radius:11px;background:#fde8e8;color:#c62828;display:flex;align-items:center;justify-content:center;font-size:1.1rem;flex:0 0 38px}
+.sbj-err .modal-body{padding:18px 20px}
+.sbj-err .err-lead{font-size:.85rem;color:#5a6a83;background:#f7f9fe;border:1px solid #e8eef9;border-radius:10px;padding:10px 12px;margin-bottom:14px}
+.sbj-err .err-list{max-height:340px;overflow:auto;border:1px solid #f0e3e3;border-radius:10px;background:#fffafb}
+.sbj-err .err-item{display:flex;gap:10px;align-items:flex-start;padding:10px 12px;border-bottom:1px solid #f6ecec;font-size:.83rem;color:#3b2b2b}
+.sbj-err .err-item:last-child{border-bottom:0}
+.sbj-err .err-line{flex:0 0 auto;font-size:.68rem;font-weight:800;color:#b02a2a;background:#fdeaea;border:1px solid #f6d6d6;border-radius:6px;padding:2px 7px;margin-top:1px;white-space:nowrap}
+.sbj-err .err-msg{min-width:0;line-height:1.5}
+.sbj-err .err-hint{color:#7a8698;font-size:.76rem;margin-top:3px}
+.sbj-err .err-hint i{color:#c08a2e;margin-right:3px}
+.sbj-err .err-more{padding:10px 12px;font-size:.78rem;color:#8a94a6;background:#fdf7f7}
+.sbj-err .err-help{margin-top:14px;background:#f6faf7;border:1px solid #e2efe6;border-radius:10px;padding:12px 14px}
+.sbj-err .err-help .t{font-size:.8rem;font-weight:800;color:#1f6b3d;margin-bottom:6px}
+.sbj-err .err-help .t i{color:#2f9e5f}
+.sbj-err .err-help ol{margin:0;padding-left:18px;font-size:.8rem;color:#40566b;line-height:1.7}
+.sbj-err .err-help b{color:#1f3b57}
+.sbj-err .modal-footer{border-top:1px solid #eef2fa;padding:12px 20px;gap:8px}
+.sbj-err .modal-footer .btn{border-radius:9px;font-weight:700}
+@media (max-width:575.98px){.sbj-bulk{padding:16px}.sbj-bulk .blk-head{gap:10px}.sbj-bulk .blk-ic{flex-basis:36px;width:36px;height:36px;font-size:1.05rem}.sbj-bulk .blk-form .blk-file{flex:1 1 100%}}
 .sbj-card-h{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;padding:13px 16px;border-bottom:1px solid #eef2fa}
 .sbj-card-h .t{font-weight:800;color:#16203a;display:flex;align-items:center;gap:8px}
 .sbj-card-h .t i{color:#2c6ed5}
@@ -348,8 +400,9 @@ layout_start('Subjects', 'subjects'); ?>
     <p>Register O-Level and A-Level subjects, set NECTA abbreviations, mark subsidiary subjects, and keep class links up to date.</p>
   </div>
   <div class="actions">
-    <a class="btn btn-light btn-sm" href="subjects.php#subject-form"><i class="bi bi-plus-lg me-1"></i> New subject</a>
-    <button class="btn btn-light btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#bulkSubjects"><i class="bi bi-file-earmark-excel me-1"></i> Bulk upload</button>
+    <a class="btn btn-light btn-sm" href="<?php echo h(url('super/subjects.php#subject-form')); ?>"><i class="bi bi-plus-lg me-1"></i> New subject</a>
+    <button class="btn btn-light btn-sm" type="button" data-bs-toggle="collapse" data-bs-target="#bulkSubjects"><i class="bi bi-file-earmark-arrow-up me-1"></i> Bulk upload</button>
+    <a class="btn btn-outline-light btn-sm" href="<?php echo h(url('super/subjects.php?export=excel' . ($fq !== '' ? '&q=' . rawurlencode($fq) : '') . ($fl !== '' ? '&level=' . rawurlencode($fl) : '') . ($fs ? '&sub=1' : ''))); ?>"><i class="bi bi-file-earmark-excel me-1"></i> Export Excel</a>
   </div>
 </div>
 
@@ -360,8 +413,73 @@ layout_start('Subjects', 'subjects'); ?>
   <div class="sbj-stat b"><span class="ico"><i class="bi bi-collection"></i></span><div><div class="v"><?php echo $nB; ?></div><div class="l">O &amp; A</div></div></div>
   <div class="sbj-stat s"><span class="ico"><i class="bi bi-star"></i></span><div><div class="v"><?php echo $nSub; ?></div><div class="l">Subsidiary</div></div></div>
 </div>
-<?php if ($report): ?>
-<div class="alert alert-danger small border-0 shadow-sm"><b>Nothing was saved.</b> Fix the errors and upload again:<ul class="mb-0"><?php foreach (array_slice($report['errors'], 0, 40) as $er) echo '<li>' . h($er) . '</li>'; ?></ul><?php if (count($report['errors']) > 40) echo '... and ' . (count($report['errors']) - 40) . ' more errors.'; ?></div>
+<?php if ($report):
+  $rep = array_slice($report['errors'], 0, 40);
+  $hintFor = function ($msg) {
+      $m = strtoupper($msg);
+      if (strpos($m, 'LEVEL') !== false) return 'Use O for O-Level, A for A-Level, or B for both levels.';
+      if (strpos($m, 'DUPLICATED') !== false) return 'A subject code may appear only once in the file.';
+      if (strpos($m, 'SUBJECT_CODE') !== false) return 'Subject code must be 2–4 digits, for example 0112.';
+      if (strpos($m, 'SUBJECT_NAME') !== false) return 'Enter the subject name, up to 120 characters.';
+      if (strpos($m, 'ABBREVIATION') !== false) return 'Shorten the NECTA abbreviation to 20 characters or fewer.';
+      if (strpos($m, 'HEADER') !== false) return 'Download the template and keep its header row unchanged.';
+      if (strpos($m, '500') !== false) return 'Split the file into batches of 500 subjects or fewer.';
+      if (strpos($m, 'NO SUBJECT ROWS') !== false) return 'Fill at least one subject row below the header, then upload again.';
+      if (strpos($m, 'ALREADY EXISTS') !== false) return 'That subject code is already registered. Change the code or remove the row.';
+      return 'Correct this row in the Excel file, then upload the file again.';
+  };
+?>
+<div class="modal fade" id="uploadErrorModal" tabindex="-1" aria-labelledby="uploadErrorTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable modal-lg">
+    <div class="modal-content sbj-err">
+      <div class="modal-header">
+        <div class="d-flex align-items-center gap-3">
+          <span class="err-ic"><i class="bi bi-exclamation-triangle"></i></span>
+          <div>
+            <h5 class="modal-title" id="uploadErrorTitle">Upload failed &mdash; nothing was saved</h5>
+            <div class="err-sub">The file was checked row by row before saving.</div>
+          </div>
+        </div>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="err-lead">Fix the <?php echo count($rep) === 1 ? 'problem' : count($rep) . ' problems'; ?> below, then upload the same file again. No subject was added or changed.</div>
+        <div class="err-list">
+          <?php foreach ($rep as $er):
+            $line = ''; $msg = $er;
+            if (preg_match('/^Line (\d+):\s*(.*)$/s', $er, $mm)) { $line = $mm[1]; $msg = $mm[2]; }
+          ?>
+          <div class="err-item">
+            <?php if ($line !== ''): ?><span class="err-line">Line <?php echo h($line); ?></span><?php endif; ?>
+            <div class="err-msg"><?php echo h($msg); ?><div class="err-hint"><i class="bi bi-arrow-return-right"></i> <?php echo h($hintFor($msg)); ?></div></div>
+          </div>
+          <?php endforeach; ?>
+          <?php if (count($report['errors']) > 40): ?><div class="err-more">&hellip; and <?php echo count($report['errors']) - 40; ?> more. Fix these, then upload again to see the rest.</div><?php endif; ?>
+        </div>
+        <div class="err-help">
+          <div class="t"><i class="bi bi-lightbulb"></i> What to do next</div>
+          <ol>
+            <li>Open the Excel file and correct the rows listed above.</li>
+            <li>Keep these values exact: <b>LEVEL</b> = O, A or B; <b>SUBSIDIARY</b> = YES or NO; <b>SUBJECT_CODE</b> = 2–4 digits.</li>
+            <li>Save the file as <b>.xlsx</b>, choose it below and press <b>Upload</b> again.</li>
+            <li>If the layout is different, download the template and copy your rows into it.</li>
+          </ol>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <a class="btn btn-outline-success btn-sm" href="?template=1"><i class="bi bi-download me-1"></i>Template</a>
+        <button type="button" class="btn btn-outline-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+        <button type="button" class="btn btn-primary btn-sm" data-bs-dismiss="modal"><i class="bi bi-arrow-repeat me-1"></i>Fix and re-upload</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  var el = document.getElementById('uploadErrorModal');
+  if (el && window.bootstrap) new bootstrap.Modal(el, { backdrop: 'static', keyboard: true }).show();
+});
+</script>
 <?php endif; ?>
 
 <div class="sbj-toolbar no-print">
@@ -386,27 +504,36 @@ layout_start('Subjects', 'subjects'); ?>
     </div>
     <div class="col-lg-3 d-flex gap-2">
       <button class="btn btn-primary btn-sm flex-grow-1"><i class="bi bi-funnel me-1"></i>Filter</button>
-      <?php if ($filtered): ?><a class="btn btn-outline-secondary btn-sm" href="subjects.php" title="Clear filters"><i class="bi bi-x-lg"></i></a><?php endif; ?>
+      <?php if ($filtered): ?><a class="btn btn-outline-secondary btn-sm" href="<?php echo h(url('super/subjects.php')); ?>" title="Clear filters"><i class="bi bi-x-lg"></i></a><?php endif; ?>
     </div>
   </form>
 </div>
 
-<div class="collapse <?php echo $report ? 'show' : ''; ?> mb-3 sbj-bulk" id="bulkSubjects">
-  <div class="sbj-card"><div class="card-body">
-    <div class="d-flex flex-wrap justify-content-between align-items-start gap-3">
-      <div style="max-width:560px">
-        <div class="fw-bold text-dark mb-1"><i class="bi bi-file-earmark-excel text-success me-1"></i>Bulk upload subjects (Excel)</div>
-        <p class="small text-muted mb-0">Download the template, fill one subject per row, then upload the <b>.xlsx</b> file. Maximum 5MB or 500 subjects. If the file has any error, nothing is saved.</p>
+<div class="collapse <?php echo $report ? 'show' : ''; ?> mb-3" id="bulkSubjects">
+  <div class="sbj-bulk">
+    <div class="blk-head">
+      <span class="blk-ic"><i class="bi bi-file-earmark-excel"></i></span>
+      <div class="blk-copy">
+        <h2 class="blk-title">Bulk upload subjects (Excel)</h2>
+        <p class="blk-sub">Download the template, fill one subject per row, then upload the <b>.xlsx</b> file. Maximum 5MB or 500 subjects — if the file has any error, nothing is saved.</p>
+        <div class="blk-steps">
+          <span><b>1</b> Download template</span>
+          <span class="sep"><i class="bi bi-chevron-right"></i></span>
+          <span><b>2</b> Fill in subjects</span>
+          <span class="sep"><i class="bi bi-chevron-right"></i></span>
+          <span><b>3</b> Upload .xlsx</span>
+        </div>
       </div>
-      <form method="post" enctype="multipart/form-data" class="d-flex flex-wrap gap-2 align-items-center">
-        <?php echo csrf_field(); ?>
-        <input type="hidden" name="action" value="import">
-        <input type="file" name="file" accept=".xlsx" class="form-control form-control-sm" style="max-width:300px" required>
-        <button class="btn btn-primary btn-sm"><i class="bi bi-upload me-1"></i>Upload</button>
-        <a class="btn btn-outline-success btn-sm" href="?template=1"><i class="bi bi-download me-1"></i>Template</a>
-      </form>
     </div>
-  </div></div>
+    <form method="post" enctype="multipart/form-data" class="blk-form">
+      <?php echo csrf_field(); ?>
+      <input type="hidden" name="action" value="import">
+      <input type="file" name="file" accept=".xlsx" class="form-control form-control-sm blk-file" required>
+      <button class="btn btn-primary btn-sm blk-btn"><i class="bi bi-upload me-1"></i>Upload</button>
+      <a class="btn btn-outline-success btn-sm blk-btn" href="?template=1"><i class="bi bi-download me-1"></i>Template</a>
+      <a class="btn btn-outline-primary btn-sm blk-btn" href="<?php echo h(url('super/subjects.php?export=excel' . ($fq !== '' ? '&q=' . rawurlencode($fq) : '') . ($fl !== '' ? '&level=' . rawurlencode($fl) : '') . ($fs ? '&sub=1' : ''))); ?>"><i class="bi bi-file-earmark-excel me-1"></i>Export Excel</a>
+    </form>
+  </div>
 </div>
 
 <form id="bulkForm" method="post" onsubmit="return subjectsConfirmBulk()">
@@ -445,8 +572,10 @@ layout_start('Subjects', 'subjects'); ?>
             <td><span class="sbj-count"><i class="bi bi-diagram-3"></i><?php echo (int)$s['n_cls']; ?></span></td>
             <td class="text-end pe-3 text-nowrap">
               <div class="sbj-actions justify-content-end">
+                <a class="btn btn-outline-primary" href="<?php echo h(url('super/syllabus_info.php?subject_id=' . (int)$s['id'])); ?>" title="View syllabus"><i class="bi bi-eye"></i></a>
+                <a class="btn btn-outline-primary" href="<?php echo h(url('super/syllabus_upload.php?subject_id=' . (int)$s['id'])); ?>" title="Upload syllabus file"><i class="bi bi-upload"></i></a>
                 <a class="btn btn-outline-secondary" href="?edit=<?php echo (int)$s['id']; ?>#subject-form" title="Edit subject"><i class="bi bi-pencil"></i></a>
-                <form method="post" class="d-inline" onsubmit="return confirm('Delete this subject?')"><?php echo csrf_field(); ?><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?php echo (int)$s['id']; ?>"><button class="btn btn-outline-danger" title="Delete subject"><i class="bi bi-trash3"></i></button></form>
+                <form method="post" class="d-inline delete-subject-form"><?php echo csrf_field(); ?><input type="hidden" name="action" value="delete"><input type="hidden" name="id" value="<?php echo (int)$s['id']; ?>"><button type="button" class="btn btn-outline-danger btn-delete-subject" title="Delete subject" data-subject-name="<?php echo h($s['name']); ?>"><i class="bi bi-trash3"></i></button></form>
               </div>
             </td>
           </tr>
@@ -528,7 +657,7 @@ layout_start('Subjects', 'subjects'); ?>
           </div>
           <div class="sbj-form-actions">
             <button class="btn btn-primary"><i class="bi bi-check2-circle me-1"></i><?php echo $edit ? 'Save changes' : 'Save subject'; ?></button>
-            <?php if ($edit): ?><a class="btn btn-outline-secondary" href="subjects.php"><i class="bi bi-x-lg me-1"></i>Cancel</a><?php endif; ?>
+            <?php if ($edit): ?><a class="btn btn-outline-secondary" href="<?php echo h(url('super/subjects.php')); ?>"><i class="bi bi-x-lg me-1"></i>Cancel</a><?php endif; ?>
           </div>
         </form>
 
@@ -554,10 +683,11 @@ layout_start('Subjects', 'subjects'); ?>
   if (all) all.addEventListener('change', function () { boxes.forEach(function (b) { b.checked = all.checked; }); refresh(); });
   boxes.forEach(function (b) { b.addEventListener('change', refresh); });
   refresh();
+
   window.subjectsConfirmBulk = function () {
     var n = boxes.filter(function (b) { return b.checked; }).length;
     if (!n) return false;
-    return confirm('Delete ' + n + ' selected subject(s)? Subjects with saved scores will not be deleted.');
+    return confirm('Delete ' + n + ' selected subject(s)? Scores, enrolments and teacher links for these subjects will also be removed.');
   };
 
   /* Live preview */
@@ -593,6 +723,45 @@ layout_start('Subjects', 'subjects'); ?>
   });
   if (subEl) subEl.addEventListener('change', sync);
   sync();
+})();
+</script>
+
+<div class="modal fade" id="deleteSubjectModal" tabindex="-1" aria-labelledby="deleteSubjectTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h5 class="modal-title" id="deleteSubjectTitle">Thibitisha kufuta somo</h5>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <p>Una uhakika unataka kufuta somo <b id="delSubjectName"></b>?</p>
+        <p class="text-danger small mb-0">Kufuta kutasababisha alama, usajili wa wanafunzi na wa walimu kuhusiana na somo hili kufutwa.</p>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Ghairi</button>
+        <button type="button" class="btn btn-danger" id="delSubjectConfirm">Futa</button>
+      </div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var modalEl = document.getElementById('deleteSubjectModal');
+  if (!modalEl || !window.bootstrap) return;
+  var modal = new bootstrap.Modal(modalEl);
+  var nameEl = document.getElementById('delSubjectName');
+  var pendingForm = null;
+  Array.prototype.slice.call(document.querySelectorAll('.btn-delete-subject')).forEach(function (btn) {
+    btn.addEventListener('click', function () {
+      pendingForm = btn.closest('form');
+      if (nameEl) nameEl.textContent = btn.getAttribute('data-subject-name') || '';
+      modal.show();
+    });
+  });
+  var confirmBtn = document.getElementById('delSubjectConfirm');
+  if (confirmBtn) confirmBtn.addEventListener('click', function () {
+    if (pendingForm) pendingForm.submit();
+  });
 })();
 </script>
 <?php layout_end();
