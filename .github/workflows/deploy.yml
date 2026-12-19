@@ -1,57 +1,31 @@
-name: Deploy to Live (FTP)
+name: Deploy to Yatosha Server
 
 on:
   push:
-    branches: [main]
-  workflow_dispatch:
+    branches:
+      - main  # Badilisha kuwa 'master' kama unatumia branch ya master
 
 jobs:
-  deploy:
+  web-deploy:
+    name: 🚀 Deploy Website
     runs-on: ubuntu-latest
     steps:
-      - name: Pakua code
+      - name: 🚚 Get latest code
         uses: actions/checkout@v4
 
-      - name: Angalia FTP credentials
-        env:
-          FTP_SERVER: ${{ secrets.FTP_SERVER }}
-          FTP_USER: ${{ secrets.FTP_USER || secrets.FTP_USERNAME }}
-          FTP_PASS: ${{ secrets.FTP_PASS || secrets.FTP_PASSWORD }}
-        run: |
-          missing=0
-          if [ -z "$FTP_SERVER" ]; then echo "::error::Missing secret FTP_SERVER"; missing=1; fi
-          if [ -z "$FTP_USER" ]; then echo "::error::Missing secret FTP_USER (or FTP_USERNAME)"; missing=1; fi
-          if [ -z "$FTP_PASS" ]; then echo "::error::Missing secret FTP_PASS (or FTP_PASSWORD)"; missing=1; fi
-          if [ "$missing" -ne 0 ]; then exit 1; fi
-          echo "FTP credentials are present."
-
-      - name: Andaa deploy-check.txt
-        run: |
-          printf 'sha=%s\n' "${GITHUB_SHA}" > deploy-check.txt
-          printf 'time=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> deploy-check.txt
-          printf 'server-dir=%s\n' "${{ vars.FTP_SERVER_DIR || secrets.FTP_SERVER_DIR || './public_html/' }}" >> deploy-check.txt
-
-      - name: Pakia kwa FTP
+      - name: 📂 Sync files via FTP
         uses: SamKirkland/FTP-Deploy-Action@v4.3.5
         with:
           server: ${{ secrets.FTP_SERVER }}
-          username: ${{ secrets.FTP_USER || secrets.FTP_USERNAME }}
-          password: ${{ secrets.FTP_PASS || secrets.FTP_PASSWORD }}
-          server-dir: ${{ vars.FTP_SERVER_DIR || secrets.FTP_SERVER_DIR || './public_html/' }}
+          username: ${{ secrets.FTP_USERNAME }}
+          password: ${{ secrets.FTP_PASSWORD }}
+          protocol: ftps
+          port: 21
+          # Kama ulielekeza FTP Root directory moja kwa moja kwenye folder la app, acha ./
+          server-dir: ./
           exclude: |
             **/.git*
             **/.git*/**
-            **/.github/**
-            config.php
-            config.local.php
+            **/node_modules/**
             .env
-            database/**
-            storage/logs/**
-            storage/tmp/**
-            storage/uploads/**
-            assets/uploads/**
-            README.md
-            tmp_reorder.js
-            zz_apply_grading_migration.php
-          additional-files: |
-            deploy-check.txt
+
