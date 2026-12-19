@@ -1,4 +1,4 @@
-name: Deploy to Namecheap
+name: Deploy to Live (FTP)
 
 on:
   push:
@@ -42,9 +42,16 @@ jobs:
             **/.git*
             **/.git*/**
             **/.github/**
+            config.php
             config.local.php
             .env
             database/**
+            storage/logs/**
+            storage/tmp/**
+            storage/uploads/**
+            assets/uploads/**
             README.md
+            tmp_reorder.js
+            zz_apply_grading_migration.php
           additional-files: |
             deploy-check.txt
