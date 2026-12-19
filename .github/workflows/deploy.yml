@@ -3,7 +3,8 @@ name: Deploy to Yatosha Server
 on:
   push:
     branches:
-      - main  # Badilisha kuwa 'master' kama unatumia branch ya master
+      - main
+  workflow_dispatch:  # Inakuruhusu ku-deploy manually kupitia kitufe cha "Run workflow" kwenye GitHub
 
 jobs:
   web-deploy:
@@ -21,11 +22,9 @@ jobs:
           password: ${{ secrets.FTP_PASSWORD }}
           protocol: ftps
           port: 21
-          # Kama ulielekeza FTP Root directory moja kwa moja kwenye folder la app, acha ./
           server-dir: ./
           exclude: |
             **/.git*
             **/.git*/**
-            **/node_modules/**
-            .env
-
+            README.md
+            config.php
